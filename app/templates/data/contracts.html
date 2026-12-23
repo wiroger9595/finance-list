@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% from "data/_filters.html" import filter_bar %}
+{% block title %}總表 · Finance List{% endblock %}
+{% block content %}
+<h1>總表</h1>
+<p class="hint">已經收進來的全部合約。一張合約的身分是「買入帳號 + 進場日期」，同一個帳號可以有多張。</p>
+
+{{ filter_bar(fields, values, errors, options, export_path) }}
+{% include "data/_contracts_table.html" %}
+
+<p class="hint">Excel 依紅利日分成多張工作表（一天一張）；CSV 是單一檔案，依紅利日排序並多一欄紅利日。匯出沿用目前的篩選條件。</p>
+<script src="/static/filters.js?v={{ static_version }}" defer></script>
+{% endblock %}

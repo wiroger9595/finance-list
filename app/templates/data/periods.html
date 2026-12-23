@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% from "data/_filters.html" import filter_bar %}
+{% block title %}週表 · Finance List{% endblock %}
+{% block content %}
+<h1>週表</h1>
+<p class="hint">每一期（週六～週五）發放的紅利。同一張合約每個月會再出現一次，所以一列是「合約 + 期間」。</p>
+
+{{ filter_bar(fields, values, errors, options, export_path) }}
+{% include "data/_periods_table.html" %}
+
+<p class="hint">Excel 依紅利日分成多張工作表（一天一張）；CSV 是單一檔案，依紅利日排序並多一欄紅利日。匯出沿用目前的篩選條件。</p>
+<script src="/static/filters.js?v={{ static_version }}" defer></script>
+{% endblock %}

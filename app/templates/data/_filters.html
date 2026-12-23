@@ -1,0 +1,46 @@
+{# 篩選列。控制項依 FilterField.kind 產生，兩個頁面共用同一份。
+   加一個篩選欄位只要改路由的欄位定義，這裡不用動。 #}
+{% macro filter_bar(fields, values, errors, options, export_path) %}
+<form class="filters" data-filters autocomplete="off">
+  {% for f in fields %}
+  <div class="field {% if f.kind == 'text' or f.kind == 'select' %}one{% else %}two{% endif %}">
+    <label>{{ f.label }}</label>
+    {% if f.kind == 'text' %}
+      <input name="{{ f.name }}" value="{{ values.get(f.name, '') }}" placeholder="包含…">
+    {% elif f.kind == 'select' %}
+      <select name="{{ f.name }}">
+        <option value="">全部</option>
+        {% for opt in options.get(f.name, []) if opt %}
+        <option value="{{ opt }}" {% if values.get(f.name) == opt|string %}selected{% endif %}>{{ opt }}</option>
+        {% endfor %}
+      </select>
+    {% elif f.kind == 'date_range' %}
+      <span class="range">
+        <input type="date" name="{{ f.name }}.from" value="{{ values.get(f.name ~ '.from', '') }}">
+        <span class="dash">～</span>
+        <input type="date" name="{{ f.name }}.to" value="{{ values.get(f.name ~ '.to', '') }}">
+      </span>
+    {% else %}
+      <span class="range">
+        <input name="{{ f.name }}.min" value="{{ values.get(f.name ~ '.min', '') }}" placeholder="最小">
+        <span class="dash">～</span>
+        <input name="{{ f.name }}.max" value="{{ values.get(f.name ~ '.max', '') }}" placeholder="最大">
+      </span>
+    {% endif %}
+    {% for suffix in ('', '.from', '.to', '.min', '.max') %}
+      {% set key = f.name ~ suffix %}
+      {% if errors.get(key) %}<span class="field-error">{{ errors[key] }}</span>{% endif %}
+    {% endfor %}
+  </div>
+  {% endfor %}
+
+  <div class="field actions">
+    <label>&nbsp;</label>
+    <span class="range">
+      <button type="button" data-clear>清除</button>
+      <a class="button" data-export href="{{ export_path }}?format=xlsx">匯出 Excel</a>
+      <a class="button" data-export href="{{ export_path }}?format=csv">匯出 CSV</a>
+    </span>
+  </div>
+</form>
+{% endmacro %}

@@ -1,0 +1,25 @@
+{# 單獨回得了的表格片段：即時篩選只換這一塊，整頁重畫游標會跳掉 #}
+<div class="scroll" data-table>
+<table>
+  <thead><tr>
+    <th>進場日期</th><th>買入帳號</th><th>賣出帳號</th><th>姓名</th>
+    <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率</th>
+  </tr></thead>
+  <tbody>
+  {% for c in rows %}
+  <tr>
+    <td>{{ c.trade_date }}</td>
+    <td>{{ c.buy_account }}</td>
+    <td>{{ c.sell_account or '—' }}</td>
+    <td>{{ c.client_name or '—' }}</td>
+    <td class="num">{% if c.amount_usd is not none %}{{ c.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
+    <td>{{ c.bonus_day or '—' }}</td>
+    <td class="num">{{ c.fx_rate or '—' }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="7" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="count" data-count>{{ rows | length }} 列{% if truncated %}（只顯示前 {{ limit }} 列）{% endif %}</p>

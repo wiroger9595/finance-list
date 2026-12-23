@@ -1,0 +1,27 @@
+<div class="scroll" data-table>
+<table>
+  <thead><tr>
+    <th>期間</th><th>進場日期</th><th>買入帳號</th><th>姓名</th>
+    <th class="num">金額(US$)</th><th class="num">紅利</th><th class="num">7 日內紅利</th>
+    <th class="num">三趴紅利</th><th class="num">進場耗損</th><th class="num">小計</th>
+    <th class="num">MT扣帳</th>
+  </tr></thead>
+  <tbody>
+  {% for p in rows %}
+  <tr>
+    <td>{{ p.period_start }} ～ {{ p.period_end }}</td>
+    <td>{{ p.contract.trade_date }}</td>
+    <td>{{ p.contract.buy_account }}</td>
+    <td>{{ p.contract.client_name or '—' }}</td>
+    <td class="num">{% if p.contract.amount_usd is not none %}{{ p.contract.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
+    {% for value in (p.bonus, p.bonus_7day, p.bonus_3pct, p.entry_cost, p.subtotal, p.mt_debit) %}
+    <td class="num">{% if value is not none %}{{ value | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
+    {% endfor %}
+  </tr>
+  {% else %}
+  <tr><td colspan="11" class="empty">{% if values %}沒有符合條件的期間發放。{% else %}還沒有任何期間發放。{% endif %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="count" data-count>{{ rows | length }} 列{% if truncated %}（只顯示前 {{ limit }} 列）{% endif %}</p>
