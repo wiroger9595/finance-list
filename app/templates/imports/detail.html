@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}批次 #{{ batch.id }} · Finance List{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/imports">← 匯入紀錄</a></p>
+<h1>批次 #{{ batch.id }}</h1>
+
+<div class="card">
+  <dl class="meta">
+    <dt>檔名</dt><dd>{{ batch.filename }}</dd>
+    <dt>來源格式</dt><dd>{{ profile.name }}（{{ profile.code }}）</dd>
+    <dt>狀態</dt><dd><span class="tag {{ batch.status }}">{{ {'parsed':'待確認','committed':'已匯入'}.get(batch.status, batch.status) }}</span></dd>
+    <dt>總列數</dt><dd>{{ batch.total_rows }}（成功 {{ batch.ok_rows }}、失敗 {{ batch.error_rows }}）</dd>
+    <dt>檔案雜湊</dt><dd><code class="hash">{{ batch.file_sha256 }}</code></dd>
+    <dt>上傳</dt><dd>{{ batch.uploaded_at | dt }} by {{ batch.uploaded_by }}</dd>
+    {% if batch.period_start %}
+    <dt>期間</dt><dd>{{ batch.period_start }} ～ {{ batch.period_end }}</dd>
+    {% endif %}
+    {% if batch.committed_at %}
+    <dt>匯入</dt><dd>{{ batch.committed_at | dt }} by {{ batch.committed_by }}</dd>
+    {% endif %}
+  </dl>
+
+  {% if period_mismatch %}
+  <p class="bad">
+    工作表名稱寫的期間是 {{ period_mismatch[0] }} ～ {{ period_mismatch[1] }}，
+    與這批被記成的 {{ batch.period_start }} ～ {{ batch.period_end }} 不一致。
+    期間是以上傳當下的日期推算的 —— 如果這是補匯舊檔，或 Eda 複製上週的檔忘了改表名，
+    這批資料就會記到錯的期間。確認無誤再匯入。
+  </p>
+  {% endif %}
+
+  {% if batch.status == 'parsed' %}
+  <div class="actions">
+    <form method="post" action="/imports/{{ batch.id }}/commit" id="commit-form">
+      {% if batch.error_rows %}
+      <label class="check">
+        <input type="checkbox" name="accept_errors" value="1" required>
+        我知道有 {{ batch.error_rows }} 列解析失敗，仍要收進成功的 {{ batch.ok_rows }} 列
+      </label>
+      {% endif %}
+      <button type="submit" class="primary">確認匯入</button>
+    </form>
+    <form method="post" action="/imports/{{ batch.id }}/discard">
+      <button type="submit" class="danger">丟棄這批</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+
+{% if errors %}
+<h2 class="bad">解析失敗的列（{{ batch.error_rows }}）</h2>
+<table>
+  <thead><tr><th class="num">列號</th><th>欄位</th><th>原因</th><th>原始內容</th></tr></thead>
+  <tbody>
+  {% for e in errors %}
+  <tr>
+    <td class="num">{{ e.row_number }}</td>
+    <td>{{ e.column_name or '—' }}</td>
+    <td>{{ e.reason }}</td>
+    <td class="ellipsis" title="{{ e.raw_text }}">{{ e.raw_text }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if errors_truncated %}<p class="hint">只顯示前 {{ errors | length }} 筆錯誤。</p>{% endif %}
+{% endif %}
+
+{% if counts %}
+<p class="summary">
+  新增 {{ counts.get('new', 0) }} 列 · 已收過 {{ counts.get('seen', 0) }} 列 ·
+  <span {% if counts.get('conflict') %}class="bad"{% endif %}>衝突 {{ counts.get('conflict', 0) }} 列</span>
+  {%- if counts.get('overwritten') %} · 已覆蓋 {{ counts['overwritten'] }} 列{% endif %}
+  {%- if counts.get('unidentifiable') %} · 無法識別 {{ counts['unidentifiable'] }} 列{% endif %}
+</p>
+{% endif %}
+{% if counts.get('conflict') and batch.status == 'parsed' %}
+<p class="hint">衝突列預設<strong>不會</strong>覆蓋現有資料。要以這次的值為準，勾選該列後再按「確認匯入」。</p>
+{% if conflicts_shown < counts['conflict'] %}
+<p class="bad">這批有 {{ counts['conflict'] }} 列衝突，但只有前 {{ conflicts_shown }} 列顯示得出來、勾得到。
+其餘的這次一律保留現有資料。</p>
+{% endif %}
+{% endif %}
+<h2>資料預覽（{{ records | length }} 列{% if batch.ok_rows > records | length %}，共 {{ batch.ok_rows }} 列，只顯示前 {{ preview_limit }} 列{% endif %}）</h2>
+<div class="scroll">
+<table>
+  <thead><tr><th class="pick"></th>{% for key, label in fields %}<th>{{ label }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for r in records %}
+  {% set d = decisions.get(r.source_row_number) %}
+  <tr class="{{ d.status.value if d else '' }}">
+    <td class="pick">
+      {%- if d and d.status.value == 'conflict' and batch.status == 'parsed' -%}
+      <input type="checkbox" form="commit-form" name="overwrite"
+             value="{{ d.key | join('@') }}"
+             title="{% for f, pair in d.differences.items() %}{{ f }}：現有 {{ pair[0] }} → 這次 {{ pair[1] }}
+{% endfor %}">
+      {%- elif d and d.status.value == 'seen' -%}<span class="tag seen">已收過</span>
+      {%- endif -%}
+    </td>
+    {% for key, label in fields %}
+      {% set v = r.normalized.get(key) %}
+      <td{% if key in money_fields %} class="num"{% endif %}>
+        {%- if v is none %}<span class="null">—</span>
+        {%- elif key in money_fields %}{{ v | usd }}
+        {%- else %}{{ v }}{% endif -%}
+      </td>
+    {% endfor %}
+  </tr>
+  {% else %}
+  <tr><td colspan="{{ fields | length + 1 }}" class="empty">沒有成功解析的列。</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

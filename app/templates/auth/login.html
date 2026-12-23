@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}登入 · Finance List{% endblock %}
+{% block content %}
+<div class="card narrow">
+  <h1>登入</h1>
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{{ next }}">
+    <label>帳號<input name="username" autocomplete="username" autofocus required></label>
+    <label>密碼<input type="password" name="password" autocomplete="current-password" required></label>
+    <button type="submit">登入</button>
+  </form>
+</div>
+{% endblock %}

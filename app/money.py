@@ -1,0 +1,78 @@
+"""金額一律以整數 micro-USD 存放，永遠不經過 float。
+
+財務資料用 float 會在加總時累積誤差，對帳就再也對不起來；SQLite 又沒有
+decimal 型別，所以統一在 DB 存 INTEGER（1 USD = 1_000_000 micros），
+運算與解析階段用 Decimal，只有輸出給人看時才格式化成字串。
+"""
+
+from __future__ import annotations
+
+import re
+from decimal import Decimal, InvalidOperation
+
+MICROS_PER_USD = 1_000_000
+_SCALE = Decimal(MICROS_PER_USD)
+
+# 原始資料常見的雜訊：千分位逗號、貨幣符號、全形空白、前後空白
+_NOISE = re.compile(r"[,\s　$＄]|USD", re.IGNORECASE)
+# 會計格式的負數：(1,234.56)
+_PARENS = re.compile(r"^\((.*)\)$")
+
+
+class MoneyError(ValueError):
+    """金額無法解析，或精度超出 micro-USD 能表示的範圍。"""
+
+
+def to_micros(value: object) -> int:
+    """把原始資料裡的金額轉成整數 micros。
+
+    超過 6 位小數時直接報錯而不是四捨五入 —— 悄悄捨去精度在對帳時會變成
+    查不出來的幾分錢差額。真的需要進位的地方（例如 cent 帳戶換算）由呼叫端
+    明確呼叫 quantize_micros。
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise MoneyError("金額為空")
+
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, int) and not isinstance(value, bool):
+        dec = Decimal(value)
+    elif isinstance(value, float):
+        # float 進到這裡就已經失真了，擋掉比默默接受安全
+        raise MoneyError(f"金額不接受 float（{value!r}），請用字串或 Decimal")
+    else:
+        text = _NOISE.sub("", str(value))
+        negated = _PARENS.match(text)
+        if negated:
+            text = "-" + negated.group(1)
+        try:
+            dec = Decimal(text)
+        except InvalidOperation as exc:
+            raise MoneyError(f"金額無法解析：{value!r}") from exc
+
+    if not dec.is_finite():
+        raise MoneyError(f"金額不是有限數值：{value!r}")
+
+    scaled = dec * _SCALE
+    if scaled != scaled.to_integral_value():
+        raise MoneyError(f"金額精度超過 6 位小數：{value!r}")
+    return int(scaled)
+
+
+def quantize_micros(value: Decimal, rounding: str = "ROUND_HALF_UP") -> int:
+    """明確指定進位方式的轉換，給換算（例如 cent 帳戶）用。"""
+    return int((value * _SCALE).to_integral_value(rounding=rounding))
+
+
+def from_micros(micros: int) -> Decimal:
+    """轉回 Decimal，供計算與比對用。"""
+    return Decimal(micros) / _SCALE
+
+
+def format_usd(micros: int, places: int = 2) -> str:
+    """輸出給人看或寫進 CSV/Excel 的固定小數位字串。
+
+    places 固定由呼叫端指定，確保同一份報表每一格的小數位一致。
+    """
+    quant = Decimal(1).scaleb(-places)
+    return str(from_micros(micros).quantize(quant))

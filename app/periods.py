@@ -1,0 +1,47 @@
+"""一期的起訖：週六到週五。
+
+期間只存在於來源檔的工作表名稱裡（如 20261212-20261218），格子裡沒有。
+但表名是人取的、會忘記改，所以系統以上傳當下的日期推算為準，表名只拿來
+比對示警 —— 見 spec §3。
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from app.config import get_settings
+
+# 週六 = weekday() 5
+_PERIOD_START_WEEKDAY = 5
+_SHEET_NAME_RE = re.compile(r"^(\d{8})-(\d{8})$")
+
+
+def week_period(at: datetime) -> tuple[date, date]:
+    """`at` 所在那一期的（起日, 迄日）。
+
+    一律換算成台北日期再判斷：週六的邊界是給人看的邊界，台北時間週六凌晨
+    0 點到 8 點在 UTC 還是週五，拿 UTC 判會把整批資料記到上一期。
+    """
+    if at.tzinfo is None:
+        # naive 會被 astimezone 當成系統本地時間，在台北的機器上與 UTC 差 8
+        # 小時 —— 剛好夠把週六凌晨的批次推回上一期，而且不會報錯
+        raise ValueError(f"week_period 需要帶時區的 datetime，收到 naive 的 {at!r}")
+    local = at.astimezone(ZoneInfo(get_settings().display_timezone)).date()
+    days_since_start = (local.weekday() - _PERIOD_START_WEEKDAY) % 7
+    start = local - timedelta(days=days_since_start)
+    return start, start + timedelta(days=6)
+
+
+def parse_period_from_sheet_name(name: str) -> tuple[date, date] | None:
+    """從工作表名稱讀期間；讀不出來回 None（不是錯誤）。"""
+    matched = _SHEET_NAME_RE.match(name.strip())
+    if matched is None:
+        return None
+    try:
+        start = datetime.strptime(matched.group(1), "%Y%m%d").date()
+        end = datetime.strptime(matched.group(2), "%Y%m%d").date()
+    except ValueError:
+        return None
+    return start, end

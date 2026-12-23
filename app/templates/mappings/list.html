@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}對照設定 · Finance List{% endblock %}
+{% block content %}
+<h1>來源格式與欄位對照</h1>
+<p class="hint">Eda 改了欄位名稱或格式時，在這裡調整對照即可，計算邏輯不受影響。</p>
+
+<table>
+  <thead><tr><th>代號</th><th>名稱</th><th>類型</th><th>每列是什麼</th><th class="num">對照欄位</th><th class="num">匯入批次</th></tr></thead>
+  <tbody>
+  {% for p in profiles %}
+  <tr>
+    <td><a href="/mappings/{{ p.code }}">{{ p.code }}</a></td>
+    <td>{{ p.name }}</td>
+    <td>{{ p.file_kind }}{% if p.sheet_name %} · {{ p.sheet_name }}{% elif p.sheet_index is not none %} · 第 {{ p.sheet_index }} 張{% endif %}</td>
+    <td>{{ record_kind_labels.get(p.record_kind, p.record_kind) }}</td>
+    <td class="num">{{ p.mappings | length }}</td>
+    <td class="num">{{ counts.get(p.code, 0) }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="empty">還沒有任何來源格式。</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<div class="card">
+  <h2>新增來源格式</h2>
+  <form method="post" action="/mappings" class="row">
+    <!-- 工作表名稱優先於索引；名稱每期都變的檔案（例如週報表）用索引 -1 指最後一張 -->
+    <label>代號<input name="code" placeholder="eda_daily_v1" required pattern="[A-Za-z0-9_\-]+"></label>
+    <label>名稱<input name="name" placeholder="Eda 日檔" required></label>
+    <label>類型
+      <select name="file_kind">
+        {% for k in file_kinds %}<option value="{{ k }}">{{ k }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>工作表<input name="sheet_name" placeholder="留空＝用索引或第一張"></label>
+    <label>工作表索引<input name="sheet_index" placeholder="-1＝最後一張" class="tiny"></label>
+    <label>標題列<input type="number" name="header_row" value="1" min="1" class="tiny"></label>
+    <label>每列是什麼
+      <select name="record_kind">
+        {% for k in record_kinds %}
+        <option value="{{ k }}">{{ record_kind_labels[k] }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit">新增</button>
+  </form>
+</div>
+{% endblock %}

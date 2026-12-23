@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}匯入紀錄 · Finance List{% endblock %}
+{% block content %}
+<h1>匯入紀錄</h1>
+
+<div class="card">
+  <h2>上傳原始資料</h2>
+  {% if profiles %}
+  <form method="post" action="/imports" enctype="multipart/form-data" class="row">
+    <label>來源格式
+      <select name="profile_code" required>
+        {% for p in profiles %}
+        <option value="{{ p.code }}">{{ p.name }}（{{ p.file_kind }}）</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>檔案<input type="file" name="file" accept=".csv,.xlsx,.xlsm" required></label>
+    <button type="submit">上傳並預覽</button>
+  </form>
+  <p class="hint">上傳後會先解析成預覽，確認無誤再按「確認匯入」才會收進正式資料。</p>
+  {% else %}
+  <p class="hint">還沒有任何來源格式，請先到 <a href="/mappings">對照設定</a> 新增一個。</p>
+  {% endif %}
+</div>
+
+<table>
+  <thead><tr>
+    <th>#</th><th>檔名</th><th>格式</th><th>狀態</th>
+    <th class="num">成功</th><th class="num">失敗</th>
+    <th>上傳時間</th><th>上傳者</th>
+  </tr></thead>
+  <tbody>
+  {% for b in batches %}
+  <tr>
+    <td><a href="/imports/{{ b.id }}">{{ b.id }}</a></td>
+    <td class="ellipsis" title="{{ b.filename }}">{{ b.filename }}</td>
+    <td>{{ b.profile_code }}</td>
+    <td><span class="tag {{ b.status }}">{{ {'parsed':'待確認','committed':'已匯入'}.get(b.status, b.status) }}</span></td>
+    <td class="num">{{ b.ok_rows }}</td>
+    <td class="num {% if b.error_rows %}bad{% endif %}">{{ b.error_rows }}</td>
+    <td>{{ b.uploaded_at | dt }}</td>
+    <td>{{ b.uploaded_by }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="8" class="empty">還沒有匯入紀錄。</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

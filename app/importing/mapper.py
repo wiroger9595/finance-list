@@ -1,0 +1,149 @@
+"""依 field_mapping 設定，把 parser 吐出的文字列轉成正規化欄位。
+
+轉換規則全部來自資料庫設定，所以 Eda 換欄名、換日期格式時只要改設定，
+計算邏輯一行都不用動（需求第 4 節最後一條）。
+
+日期格式刻意不自動猜：03/04/2026 到底是 3 月 4 日還是 4 月 3 日，猜錯會讓
+整個期間切分錯掉而且不會報錯。要用非 ISO 格式就在 transform 寫明，
+例如 date:%d/%m/%Y。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from app.money import MoneyError, to_micros
+
+ISO_DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+TRANSFORMS = ("text", "money", "decimal", "int", "date", "datetime", "email", "account_no", "bool")
+
+
+class MappingError(Exception):
+    """單一儲存格轉換失敗。訊息要能直接貼給使用者看。"""
+
+    def __init__(self, column: str, reason: str) -> None:
+        super().__init__(reason)
+        self.column = column
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class MappingRule:
+    source_column: str
+    target_field: str
+    transform: str = "text"
+    required: bool = False
+
+
+@dataclass
+class MappedRow:
+    row_number: int
+    normalized: dict[str, Any] = field(default_factory=dict)
+    errors: list[MappingError] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+
+def missing_columns(rules: list[MappingRule], columns: list[str]) -> list[str]:
+    """設定裡有、但檔案裡沒有的欄位。
+
+    這是整個檔案的問題，要在預覽階段就擋下來，不要讓使用者逐列看到同一個錯。
+    """
+    present = set(columns)
+    return [r.source_column for r in rules if r.source_column not in present]
+
+
+def _as_date(text: str, fmt: str | None, column: str, with_time: bool) -> str:
+    formats = (fmt,) if fmt else ISO_DATE_FORMATS
+    candidate = text.strip()
+    for f in formats:
+        try:
+            parsed = datetime.strptime(candidate, f)
+            return parsed.isoformat(sep=" ") if with_time else parsed.date().isoformat()
+        except ValueError:
+            continue
+    # parser 把 Excel 日期轉成 ISO 了，這裡補一手 fromisoformat
+    try:
+        parsed = datetime.fromisoformat(candidate)
+        return parsed.isoformat(sep=" ") if with_time else parsed.date().isoformat()
+    except ValueError:
+        pass
+    expected = fmt or " / ".join(ISO_DATE_FORMATS)
+    raise MappingError(column, f"日期格式不符（預期 {expected}）：{text!r}")
+
+
+def apply_transform(value: str | None, transform: str, column: str) -> Any:
+    """把一格文字轉成正規化後的值。空值由呼叫端判斷 required，這裡回 None。"""
+    if value is None or not str(value).strip():
+        return None
+
+    text = str(value).strip()
+    kind, _, arg = transform.partition(":")
+
+    if kind == "text":
+        return text
+    if kind == "account_no":
+        # 帳號是識別字串不是數字，前導零必須留著
+        return text.replace(" ", "")
+    if kind == "money":
+        try:
+            return to_micros(text)
+        except MoneyError as exc:
+            raise MappingError(column, str(exc)) from exc
+    if kind == "decimal":
+        try:
+            return str(Decimal(text.replace(",", "")))
+        except InvalidOperation as exc:
+            raise MappingError(column, f"數值無法解析：{text!r}") from exc
+    if kind == "int":
+        try:
+            return int(Decimal(text.replace(",", "")))
+        except (InvalidOperation, ValueError) as exc:
+            raise MappingError(column, f"整數無法解析：{text!r}") from exc
+    if kind == "date":
+        return _as_date(text, arg or None, column, with_time=False)
+    if kind == "datetime":
+        return _as_date(text, arg or None, column, with_time=True)
+    if kind == "email":
+        lowered = text.lower()
+        if not EMAIL_RE.match(lowered):
+            raise MappingError(column, f"email 格式不正確：{text!r}")
+        return lowered
+    if kind == "bool":
+        lowered = text.lower()
+        if lowered in ("true", "1", "y", "yes", "是"):
+            return True
+        if lowered in ("false", "0", "n", "no", "否"):
+            return False
+        raise MappingError(column, f"布林值無法判讀：{text!r}")
+
+    raise MappingError(column, f"未知的轉換方式：{transform!r}")
+
+
+def map_row(row_number: int, values: dict[str, str | None], rules: list[MappingRule]) -> MappedRow:
+    """轉換一列。
+
+    一格失敗不會中斷整列 —— 全部錯誤一次收集起來，使用者才能一輪改完，
+    不用匯入五次才看到五個錯。
+    """
+    result = MappedRow(row_number=row_number)
+    for rule in rules:
+        raw_value = values.get(rule.source_column)
+        try:
+            converted = apply_transform(raw_value, rule.transform, rule.source_column)
+        except MappingError as exc:
+            result.errors.append(exc)
+            continue
+        if converted is None and rule.required:
+            result.errors.append(MappingError(rule.source_column, "必填欄位是空的"))
+            continue
+        result.normalized[rule.target_field] = converted
+    return result

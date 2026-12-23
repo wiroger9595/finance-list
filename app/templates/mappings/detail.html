@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}{{ profile.name }} · 對照設定{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/mappings">← 對照設定</a></p>
+<h1>{{ profile.name }} <small>{{ profile.code }}</small></h1>
+<p class="hint">
+  {{ profile.file_kind }}{% if profile.sheet_name %}／工作表「{{ profile.sheet_name }}」{% elif profile.sheet_index is not none %}／第 {{ profile.sheet_index }} 張工作表{% endif %}，
+  標題在第 {{ profile.header_row }} 列。已用這個格式匯入 {{ committed_count }} 個批次。
+</p>
+
+<div class="card">
+  <h2>格式設定</h2>
+  <form method="post" action="/mappings/{{ profile.code }}/settings" class="row">
+    <label>名稱<input name="name" value="{{ profile.name }}" required></label>
+    <label>每列是什麼
+      <select name="record_kind">
+        {% for k, label in record_kind_labels.items() %}
+        <option value="{{ k }}" {% if profile.record_kind == k %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>備註<input name="notes" value="{{ profile.notes or '' }}" placeholder="例如：週表名稱每週變，用位置 -1"></label>
+    <label class="check"><input type="checkbox" name="is_active" value="1"
+      {% if profile.is_active %}checked{% endif %}> 啟用（可用來上傳）</label>
+    <button type="submit">儲存</button>
+  </form>
+  {% if profile.notes %}<p class="hint">備註：{{ profile.notes }}</p>{% endif %}
+</div>
+
+<table>
+  <thead><tr><th>來源欄名</th><th>內部欄位</th><th>顯示名稱</th><th>轉換</th><th>必填</th><th></th></tr></thead>
+  <tbody>
+  {% for m in profile.mappings %}
+  <tr>
+    <td>{{ m.source_column }}</td>
+    <td><code>{{ m.target_field }}</code></td>
+    <td>{{ m.display_name or '—' }}</td>
+    <td><code>{{ m.transform }}</code></td>
+    <td>{{ '是' if m.required else '—' }}</td>
+    <td class="num">
+      <form method="post" action="/mappings/{{ profile.code }}/fields/{{ m.id }}/delete">
+        <button class="link danger">刪除</button>
+      </form>
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="empty">還沒有對照設定，這個格式無法匯入。</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<div class="card">
+  <h2>新增對照</h2>
+  <form method="post" action="/mappings/{{ profile.code }}/fields" class="row">
+    <label>來源欄名<input name="source_column" placeholder="Eda 檔的標題文字" required></label>
+    <label>內部欄位<input name="target_field" placeholder="amount" required pattern="[A-Za-z0-9_]+"></label>
+    <label>顯示名稱<input name="display_name" placeholder="金額（留空＝顯示內部欄位）"></label>
+    <label>轉換
+      <select name="transform">
+        {% for t in transforms %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" name="required" value="1"> 必填</label>
+    <button type="submit">新增</button>
+  </form>
+  <p class="hint">
+    日期若不是 <code>YYYY-MM-DD</code>／<code>YYYY/MM/DD</code>，在轉換欄直接寫格式，
+    例如 <code>date:%d/%m/%Y</code> —— 系統不會自己猜 03/04 是三月四日還是四月三日。
+    金額用 <code>money</code>（存成整數 micro-USD），帳號用 <code>account_no</code>（保留前導零）。
+    內部欄位維持英文 snake_case（之後匯出好接），中文填在顯示名稱。
+    來源檔有兩個同名欄位時，parser 會依序加上 A／B 尾碼，例如兩個「帳 號」會變成
+    <code>帳 號A</code>、<code>帳 號B</code>，對照請填加了尾碼的名字。
+  </p>
+</div>
+{% endblock %}
