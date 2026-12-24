@@ -49,6 +49,21 @@ def test_xlsx_writes_money_as_numbers_not_micros():
     assert ws.cell(row=2, column=2).value == "22579"   # 帳號保持字串，前導零才不會掉
 
 
+def test_xlsx_money_columns_have_fixed_two_decimals():
+    """同一欄的小數位要一致。
+
+    Excel 的 General 格式會把 50000.0 印成 50000、0.5 印成 0.5，收到檔的人
+    得自己對齊小數點才看得出金額大小（需求第 8 節）。
+    """
+    rows = ROWS + [{"trade_date": "2026-11-21", "buy_account": "22580",
+                    "amount_usd": 500_000, "bonus_day": "每月 18 號"}]
+    wb = openpyxl.load_workbook(io.BytesIO(to_xlsx(rows, COLUMNS, MONEY)))
+    ws = wb["每月 18 號"]
+    assert [ws.cell(row=r, column=3).number_format for r in (2, 3)] == ["0.00", "0.00"]
+    # 帳號那欄不是金額，不要被套上數字格式
+    assert ws.cell(row=2, column=2).number_format == "General"
+
+
 def test_csv_is_one_file_sorted_by_bonus_day():
     text = to_csv(ROWS, COLUMNS, MONEY).decode("utf-8-sig")
     lines = text.strip().splitlines()

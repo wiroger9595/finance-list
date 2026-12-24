@@ -15,6 +15,8 @@ from app.auth import hash_password
 from app.config import get_settings
 from app.db import SessionLocal
 from app.models import User
+from app.permissions import ADMIN, ROLE_NAMES, ROLE_PERMS
+from app.users import MIN_PASSWORD_LENGTH
 
 
 def cmd_info(_: argparse.Namespace) -> int:
@@ -26,9 +28,6 @@ def cmd_init_db(_: argparse.Namespace) -> int:
     # 先報出目標再動手：本機和 Turso 只差 .env 裡兩行，跑錯邊很難發現
     print(f"要套用 migration 的對象: {get_settings().backend_label}")
     return subprocess.call([sys.executable, "-m", "alembic", "upgrade", "head"])
-
-
-MIN_PASSWORD_LENGTH = 10
 
 
 def _prompt_new_password(label: str = "密碼") -> str | None:
@@ -62,6 +61,7 @@ def cmd_create_user(args: argparse.Namespace) -> int:
                 username=args.username,
                 password_hash=hash_password(password),
                 display_name=args.display_name or args.username,
+                role=args.role,
             )
         )
         session.commit()
@@ -103,7 +103,12 @@ def cmd_list_users(_: argparse.Namespace) -> int:
         print("還沒有任何帳號，用 create-user 建一個。")
         return 0
     for u in users:
-        print(f"{u.username:20} {u.display_name:20} {'啟用' if u.is_active else '停用'}")
+        role = ROLE_NAMES.get(u.role, u.role)
+        print(
+            f"{u.username:20} {u.display_name:20} {role:8} "
+            f"{'啟用' if u.is_active else '停用'}"
+            f"{' · 待改密碼' if u.must_change_password else ''}"
+        )
     return 0
 
 
@@ -116,6 +121,9 @@ def main() -> int:
     p = sub.add_parser("create-user", help="新增登入帳號")
     p.add_argument("username")
     p.add_argument("--display-name", default="")
+    # 預設 admin：這個指令只在本機用，用途就是開出第一個管得動系統的帳號。
+    # 之後的人請用網頁上的帳號管理開，Render 免費方案沒有 Shell
+    p.add_argument("--role", default=ADMIN, choices=sorted(ROLE_PERMS))
     p.set_defaults(func=cmd_create_user)
 
     p = sub.add_parser("reset-password", help="重設既有帳號的密碼")

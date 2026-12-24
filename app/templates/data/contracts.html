@@ -8,6 +8,10 @@
 {{ filter_bar(fields, values, errors, options, export_path) }}
 {% include "data/_contracts_table.html" %}
 
-<p class="hint">Excel 依紅利日分成多張工作表（一天一張）；CSV 是單一檔案，依紅利日排序並多一欄紅利日。匯出沿用目前的篩選條件。</p>
+<p class="hint">
+  匯出的是給人看的合約報表（<strong>不是</strong> CRM 出入金檔，不能上傳 CRM）：
+  Excel 依紅利日分成多張工作表（一天一張）；CSV 是單一檔案，依紅利日排序並多一欄紅利日。
+  匯出沿用目前的篩選條件，按下去會先進確認頁。
+</p>
 <script src="/static/filters.js?v={{ static_version }}" defer></script>
 {% endblock %}

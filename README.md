@@ -32,14 +32,77 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"   # 填進 FL_SECRE
 #  資料庫後端: Turso (xxx.turso.io)   或   本機 SQLite (…/data/finance.db)
 ```
 
-另開一個終端機建第一個帳號（網頁沒有註冊功能，帳號一律由這裡開）：
+另開一個終端機建第一個帳號（網頁沒有註冊功能，第一個帳號一定要從這裡開）：
 
 ```bash
 .venv/bin/python manage.py create-user robert --display-name Robert
 ```
 
+`--role` 預設是 `admin`，之後的人請用網頁上的「帳號管理」開。**第二個帳號不是
+可選的**：權責分離不讓上傳資料的人自己確認匯入，只有一個帳號的話按不下去。
+
 上 server：`./run.sh prod`（綁 127.0.0.1，前面放反向代理），並把 `.env` 的
 `FL_SECURE_COOKIE` 設為 `true`、`FL_DEBUG` 設為 `false`。
+
+## 角色與權限
+
+四個角色，都在 `app/permissions.py` 裡，改權限只改那一個檔：
+
+| 角色 | 能做什麼 |
+|---|---|
+| 系統管理 `admin` | 全部，含帳號管理 |
+| 財務操作 `operator` | 上傳、丟棄批次、改對照設定、產出匯出檔 |
+| 審核主管 `reviewer` | 確認匯入、標記已上傳 CRM、產出匯出檔 |
+| 唯讀 `viewer` | 只能看：總表、週表、匯入紀錄、匯出紀錄與匯出預覽 |
+
+兩條規則值得單獨記住：
+
+- **權責分離**：上傳批次的人不能自己確認匯入，**admin 也擋**。擋的是流程不是
+  信任。丟棄不擋 —— 丟的是還沒入帳的解析結果，沒有重複入帳的風險。
+- **唯讀不能產出匯出檔**。產檔會寫 `export_record`、在來源列蓋 `export_code`，
+  蓋過的列之後會被「排除已匯出」篩掉 —— 那會影響別人下次撈到什麼，不是唯讀。
+
+權限不足會看到 403 頁，而且在 `audit_log` 留一筆 `perm.denied`。
+`tests/test_rbac_routes.py` 會掃過所有路由，新增端點忘了掛權限時測試會點名它。
+
+### 忘記密碼
+
+沒有自助重設 —— 專案不存 email，也沒有 SMTP，寄不出重設連結。三種情況：
+
+| 誰忘記 | 怎麼辦 |
+|---|---|
+| 一般使用者 | 找系統管理員，在「帳號管理」頁按「重設密碼」 |
+| 其中一個管理員 | 同上，由另一個管理員重設 |
+| **最後一個管理員** | 只能在本機跑 `.venv/bin/python manage.py reset-password <帳號>` |
+
+最後那條是唯一的自救路徑，因為 Render 免費方案沒有 Shell。能跑的前提是人在
+一台 clone 過這個 repo、且 `.env` 有 `DB_URL` / `DB_TOKEN` 的機器前面 ——
+本機與線上連的是同一個 Turso，本機改完線上立刻生效。
+
+被重設的帳號下次登入會被強制改密碼，所以管理員不會留著知道別人的密碼。
+
+## 部署到 Render
+
+目前跑在 Render 免費方案：<https://finance-list.onrender.com>（Singapore region，
+推上 GitHub `main` 就自動部署）。repo 裡**沒有** `render.yaml`，下面這些都設在
+Render dashboard 上，改動前先看這張表：
+
+| 項目 | 值 | 為什麼是這個值 |
+|---|---|---|
+| Build Command | `pip install .` | 專案用 setuptools，Render 自動填的 `poetry install` 會失敗（沒有 `poetry.lock`） |
+| Start Command | `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT` | 免費方案鎖住 Pre-Deploy Command，migration 只能塞進 start command；`--host 0.0.0.0` 也是必要的，`run.sh prod` 綁的 127.0.0.1 會被 Render 判定沒啟動成功 |
+| `PYTHON_VERSION` | `3.12.13` | **不能拿掉。** Render 預設抓最新的 Python，而 `libsql-experimental` 0.0.55 在 PyPI 上的 manylinux wheel 最高只到 cp313；沒 wheel 就改用 maturin 現場編 Rust，Render 的 build 環境編不起來 |
+| 其他環境變數 | `FL_SECRET_KEY`、`FL_SECURE_COOKIE=true`、`FL_DEBUG=false`、`DB_URL`、`DB_TOKEN` | 與 `.env` 同名同義 |
+
+開帳號：免費方案沒有 Shell，`manage.py create-user` 只能在本機跑 —— 但本機 `.env`
+與 Render 連的是同一個 Turso DB，本機建完雲端立刻能用。日常開帳號走網頁的
+「帳號管理」頁（admin 限定），CLI 只用來開第一個管理帳號。
+
+免費方案的脾氣：閒置 15 分鐘休眠、喚醒約 50 秒；750 instance 小時／月由整個
+workspace 的 free service 共用（休眠期間不計）。免費 Postgres 建立 30 天後就過期，
+所以資料庫繼續用 Turso，不用 Render 自己的。
+
+自架 server 走上面的 `./run.sh prod`，這一節不適用。
 
 ## 資料庫後端
 
@@ -108,7 +171,7 @@ Turso 每個 statement 是一次網路往返，實測 **92 ms**。五千列的�
 ## 測試
 
 ```bash
-.venv/bin/pytest                                   # 78 項，跑本機 SQLite，約 2 秒
+.venv/bin/pytest                                   # 359 項，跑本機 SQLite，約 14 秒
 FL_TEST_TURSO=1 .venv/bin/pytest tests/test_turso_integration.py   # 5 項，打真實 Turso
 ```
 
@@ -129,6 +192,8 @@ app/
   errors.py           跨後端的約束錯誤判斷
   config.py / db.py   設定與連線（後端選擇、SQLite 的 foreign_keys/WAL）
   auth.py / audit.py  登入與稽核軌跡
+  permissions.py      角色與權限矩陣（唯一真相來源）
+  users.py            帳號管理與兩道護欄
   importing/
     parser.py         檔案 → 逐列文字值
     mapper.py         文字值 → 正規化欄位（吃 field_mapping 設定）

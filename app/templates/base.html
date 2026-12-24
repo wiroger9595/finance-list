@@ -13,9 +13,15 @@
   <a href="/contracts" class="{% if request.url.path.startswith('/contracts') %}on{% endif %}">總表</a>
   <a href="/periods" class="{% if request.url.path.startswith('/periods') %}on{% endif %}">週表</a>
   <a href="/imports" class="{% if request.url.path.startswith('/imports') %}on{% endif %}">匯入紀錄</a>
+  <a href="/exports" class="{% if request.url.path.startswith('/exports') %}on{% endif %}">匯出紀錄</a>
+  {% if user.can('mapping.view') %}
   <a href="/mappings" class="{% if request.url.path.startswith('/mappings') %}on{% endif %}">對照設定</a>
+  {% endif %}
+  {% if user.can('user.manage') %}
+  <a href="/users" class="{% if request.url.path.startswith('/users') %}on{% endif %}">帳號管理</a>
+  {% endif %}
   <span class="spacer"></span>
-  <span class="who">{{ user.display_name }}</span>
+  <a href="/password" class="who">{{ user.display_name }}</a>
   <form method="post" action="/logout"><button class="link">登出</button></form>
 </nav>
 {% endif %}

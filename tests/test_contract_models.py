@@ -12,6 +12,9 @@ from app.models import BonusPeriod, Contract, ImportBatch, SourceProfile
 def batch(session) -> ImportBatch:
     """bonus_period.batch_id 是 NOT NULL FK —— 期間發放一定來自某一批匯入。"""
     session.add(SourceProfile(code="w", name="W", file_kind="xlsm", header_row=1))
+    # 先落地：兩者之間沒有 ORM relationship，只有 FK 欄位，同一個 flush 裡的
+    # 插入順序不保證，會隨測試順序撞 FOREIGN KEY constraint
+    session.flush()
     b = ImportBatch(filename="w.xlsm", file_sha256="x" * 64, file_size=1,
                     profile_code="w", status="parsed", uploaded_by="robert")
     session.add(b)

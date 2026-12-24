@@ -31,6 +31,12 @@
 
   {% if batch.status == 'parsed' %}
   <div class="actions">
+    {% if not user.can('import.commit') %}
+    <p class="hint">確認匯入要由有審核權限的人來按。</p>
+    {% elif batch.uploaded_by == user.username %}
+    {# 權責分離：service 層本來就會擋，這裡只是不要讓人按了才被打回票 #}
+    <p class="hint">這批是你自己上傳的，要由另一個人確認匯入。</p>
+    {% else %}
     <form method="post" action="/imports/{{ batch.id }}/commit" id="commit-form">
       {% if batch.error_rows %}
       <label class="check">
@@ -40,9 +46,12 @@
       {% endif %}
       <button type="submit" class="primary">確認匯入</button>
     </form>
+    {% endif %}
+    {% if user.can('import.discard') %}
     <form method="post" action="/imports/{{ batch.id }}/discard">
       <button type="submit" class="danger">丟棄這批</button>
     </form>
+    {% endif %}
   </div>
   {% endif %}
 </div>

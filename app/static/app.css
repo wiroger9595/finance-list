@@ -39,6 +39,8 @@ h2 { font-size: 15px; margin: 24px 0 8px; }
 .crumb { margin: 0 0 12px; }
 .crumb a, a { color: var(--accent); }
 .hint { color: var(--muted); font-size: 13px; margin: 8px 0 0; }
+/* 防重還沒做，匯出的檔重複上傳 CRM 會重複入帳 —— 這句要比一般說明顯眼 */
+.hint.warn { color: #9a6b00; background: var(--warn-bg); border-radius: 6px; padding: 8px 12px; }
 
 .card {
   background: var(--card); border: 1px solid var(--line); border-radius: 8px;
@@ -79,6 +81,15 @@ tr:last-child td { border-bottom: 0; }
 .num { text-align: right; font-variant-numeric: tabular-nums;
   font-family: ui-monospace, "SF Mono", Menlo, monospace; }
 td.ellipsis { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 檔名要逐字比對（跟手上那份檔對），等寬才看得出差一碼 */
+.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+/* 確認頁的摘要：兩欄的鍵值表，不要長得像資料表格 */
+table.plain { background: none; }
+table.plain th { width: 90px; text-align: left; color: var(--muted); font-weight: 400; }
+table.plain th, table.plain td { border: 0; padding: 3px 0; }
+/* 不能按的確認鈕要看得出來不能按，不然使用者會一直戳 */
+button[disabled] { opacity: .45; cursor: not-allowed; }
+.not-exported { color: var(--muted); }
 .empty { color: var(--muted); text-align: center; padding: 24px; }
 .null { color: var(--muted); }
 .bad { color: var(--bad); }

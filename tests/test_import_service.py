@@ -24,6 +24,10 @@ from app.models import (
     SourceProfile,
 )
 
+UPLOADER = "robert"
+# 權責分離：確認匯入的必須是另一個人
+REVIEWER = "wendy"
+
 CSV_OK = "客戶信箱,帳號,金額,日期\nalice@example.com,0012345,100.00,2026-04-01\nbob@example.com,0012346,50.5,2026-04-02\n"
 CSV_WITH_BAD_ROWS = (
     "客戶信箱,帳號,金額,日期\n"
@@ -58,7 +62,7 @@ def profile(session) -> SourceProfile:
 def do_preview(session, text, filename="eda.csv", profile_code="eda_daily"):
     return preview_import(
         session, data=text.encode("utf-8"), filename=filename,
-        profile_code=profile_code, actor="robert",
+        profile_code=profile_code, actor=UPLOADER,
     )
 
 
@@ -73,20 +77,20 @@ def test_preview_does_not_commit_anything(session, profile):
 
 def test_committed_import_records_who_and_when(session, profile):
     batch = do_preview(session, CSV_OK).batch
-    committed = commit_import(session, batch.id, actor="robert", accept_errors=False)
+    committed = commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
 
     assert committed.status == "committed"
-    assert committed.committed_by == "robert"
+    assert committed.committed_by == REVIEWER
     assert committed.committed_at is not None
 
     log = session.scalar(select(AuditLog).where(AuditLog.action == "import.commit"))
-    assert log.actor == "robert"
+    assert log.actor == REVIEWER
     assert log.detail["sha256"] == committed.file_sha256
 
 
 def test_same_file_cannot_be_imported_twice(session, profile):
     batch = do_preview(session, CSV_OK).batch
-    commit_import(session, batch.id, actor="robert", accept_errors=False)
+    commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
 
     with pytest.raises(DuplicateImport) as exc:
         do_preview(session, CSV_OK, filename="重新寄一次.csv")
@@ -103,7 +107,7 @@ def test_duplicate_is_blocked_at_commit_even_if_both_were_staged_first(session, 
     second = do_preview(session, CSV_OK, filename="b.csv").batch
     assert first.id != second.id
 
-    commit_import(session, first.id, actor="robert", accept_errors=False)
+    commit_import(session, first.id, actor=REVIEWER, accept_errors=False)
     with pytest.raises(DuplicateImport):
         commit_import(session, second.id, actor="eda", accept_errors=False)
 
@@ -131,10 +135,10 @@ def test_rows_with_errors_block_commit_until_explicitly_accepted(session, profil
     batch = do_preview(session, CSV_WITH_BAD_ROWS).batch
 
     with pytest.raises(ImportRejected, match="2 列解析失敗"):
-        commit_import(session, batch.id, actor="robert", accept_errors=False)
+        commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
     assert session.get(ImportBatch, batch.id).status == "parsed"
 
-    committed = commit_import(session, batch.id, actor="robert", accept_errors=True)
+    committed = commit_import(session, batch.id, actor=REVIEWER, accept_errors=True)
     assert committed.status == "committed"
     assert committed.ok_rows == 1
     # 錯誤列即使在匯入後也留著，日後查得到當初漏了什麼
@@ -146,7 +150,7 @@ def test_rows_with_errors_block_commit_until_explicitly_accepted(session, profil
 def test_nothing_parsed_cannot_be_committed(session, profile):
     batch = do_preview(session, "客戶信箱,帳號,金額,日期\nbad,x,y,z\n").batch
     with pytest.raises(ImportRejected, match="沒有任何一列解析成功"):
-        commit_import(session, batch.id, actor="robert", accept_errors=True)
+        commit_import(session, batch.id, actor=REVIEWER, accept_errors=True)
 
 
 def test_every_record_traces_back_to_its_source_row(session, profile):
@@ -189,7 +193,7 @@ def test_discarding_a_staged_batch_removes_its_rows(session, profile):
 
 def test_committed_batch_cannot_be_discarded(session, profile):
     batch = do_preview(session, CSV_OK).batch
-    commit_import(session, batch.id, actor="robert", accept_errors=False)
+    commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
 
     with pytest.raises(ImportRejected, match="不能直接丟棄"):
         discard_import(session, batch.id, actor="robert")
@@ -288,10 +292,10 @@ def test_same_file_with_another_profile_is_not_a_duplicate(session, profile, wee
     而且使用者只會看到一行 flash、匯入紀錄裡什麼都沒有。
     """
     first = do_preview(session, CSV_OK).batch
-    commit_import(session, first.id, actor="robert", accept_errors=False)
+    commit_import(session, first.id, actor=REVIEWER, accept_errors=False)
 
     second = do_preview(session, CSV_OK, profile_code="eda_weekly").batch
-    commit_import(session, second.id, actor="robert", accept_errors=False)
+    commit_import(session, second.id, actor=REVIEWER, accept_errors=False)
 
     assert session.get(ImportBatch, second.id).status == "committed"
 
@@ -299,7 +303,7 @@ def test_same_file_with_another_profile_is_not_a_duplicate(session, profile, wee
 def test_same_file_same_profile_is_still_a_duplicate(session, profile, weekly_profile):
     """放寬防重鍵之後，原本的防線不能跟著鬆掉。"""
     first = do_preview(session, CSV_OK).batch
-    commit_import(session, first.id, actor="robert", accept_errors=False)
+    commit_import(session, first.id, actor=REVIEWER, accept_errors=False)
 
     with pytest.raises(DuplicateImport):
         do_preview(session, CSV_OK, filename="再寄一次.csv")
@@ -372,7 +376,7 @@ def test_unparseable_sheet_name_is_not_a_mismatch(session, profile, monkeypatch)
 
 def test_commit_writes_contracts(session, profile):
     result = do_preview(session, CSV_OK)
-    commit_import(session, result.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
     assert session.query(Contract).count() == 2
 
 
@@ -383,7 +387,7 @@ def test_accumulating_list_marks_old_rows_seen_and_new_row_new(session, profile)
     DuplicateImport 擋下，根本測不到列層級的判定。
     """
     first = do_preview(session, CSV_OK)
-    commit_import(session, first.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
     second = do_preview(session, CSV_WEEK_TWO, filename="eda-w2.csv")
     assert [d.status for d in second.decisions] == [
         RowStatus.SEEN, RowStatus.SEEN, RowStatus.NEW,
@@ -392,28 +396,28 @@ def test_accumulating_list_marks_old_rows_seen_and_new_row_new(session, profile)
 
 def test_accumulating_list_does_not_duplicate_contracts(session, profile):
     first = do_preview(session, CSV_OK)
-    commit_import(session, first.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
     second = do_preview(session, CSV_WEEK_TWO, filename="w2.csv")
-    commit_import(session, second.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
     # 重送的兩列不得再長出合約，只有新的那列會
     assert session.query(Contract).count() == 3
 
 
 def test_conflict_is_not_overwritten_by_default(session, profile):
     first = do_preview(session, CSV_OK)
-    commit_import(session, first.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
     changed = CSV_OK.replace("100.00", "999.00")
     second = do_preview(session, changed, filename="changed.csv")
-    commit_import(session, second.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
     assert 999_000_000 not in {c.amount_usd for c in session.query(Contract).all()}
 
 
 def test_conflict_overwrites_when_key_is_selected(session, profile):
     first = do_preview(session, CSV_OK)
-    commit_import(session, first.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
     changed = CSV_OK.replace("100.00", "999.00")
     second = do_preview(session, changed, filename="changed2.csv")
-    commit_import(session, second.batch.id, actor="robert", accept_errors=False,
+    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False,
                   overwrite_keys={("0012345", "2026-04-01")})
     assert 999_000_000 in {c.amount_usd for c in session.query(Contract).all()}
     # 覆蓋要留痕
@@ -426,7 +430,7 @@ def test_weekly_row_creates_its_contract(session, profile):
     profile.record_kind = "bonus_period"
     session.commit()
     result = do_preview(session, CSV_OK)
-    commit_import(session, result.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
     assert session.query(Contract).count() == 2
     assert session.query(BonusPeriod).count() == 2
 
@@ -436,7 +440,7 @@ def test_profile_without_record_kind_is_rejected(session, profile):
     session.commit()
     result = do_preview(session, CSV_OK)
     with pytest.raises(ImportRejected, match="record_kind"):
-        commit_import(session, result.batch.id, actor="robert", accept_errors=False)
+        commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
 
 
 # --- 週表（record_kind = bonus_period）的身分是「合約 + 期間」，不是合約 ---
@@ -487,7 +491,7 @@ def test_weekly_same_period_same_values_is_seen_not_conflict(session, period_pro
     """
     _frozen(monkeypatch)
     first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
 
     again = do_preview(session, WEEKLY_CSV + "\n", filename="w-again.csv",
                        profile_code="eda_period")
@@ -497,7 +501,7 @@ def test_weekly_same_period_same_values_is_seen_not_conflict(session, period_pro
 def test_weekly_changed_amount_is_conflict(session, period_profile, monkeypatch):
     _frozen(monkeypatch)
     first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
 
     changed = WEEKLY_CSV.replace(",10.00", ",11.00")
     second = do_preview(session, changed, filename="w-fix.csv", profile_code="eda_period")
@@ -514,15 +518,15 @@ def test_weekly_amount_correction_is_silently_dropped_unless_overwritten(
     """
     _frozen(monkeypatch)
     first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
 
     changed = WEEKLY_CSV.replace(",10.00", ",11.00")
     second = do_preview(session, changed, filename="w-fix2.csv", profile_code="eda_period")
-    commit_import(session, second.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
     assert {p.bonus for p in session.query(BonusPeriod).all()} == {10_000_000, 20_000_000}
 
     third = do_preview(session, changed + "\n", filename="w-fix3.csv", profile_code="eda_period")
-    commit_import(session, third.batch.id, actor="robert", accept_errors=False,
+    commit_import(session, third.batch.id, actor=REVIEWER, accept_errors=False,
                   overwrite_keys={("0012345", "2026-04-01", "2026-12-12")})
     assert {p.bonus for p in session.query(BonusPeriod).all()} == {11_000_000, 20_000_000}
     assert "bonus_period.overwrite" in {a.action for a in session.query(AuditLog).all()}
@@ -531,10 +535,10 @@ def test_weekly_amount_correction_is_silently_dropped_unless_overwritten(
 def test_weekly_overwrite_does_not_duplicate_the_period_row(session, period_profile, monkeypatch):
     _frozen(monkeypatch)
     first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
     changed = WEEKLY_CSV.replace(",10.00", ",11.00")
     second = do_preview(session, changed, filename="w-fix4.csv", profile_code="eda_period")
-    commit_import(session, second.batch.id, actor="robert", accept_errors=False,
+    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False,
                   overwrite_keys={("0012345", "2026-04-01", "2026-12-12")})
     assert session.query(BonusPeriod).count() == 2
 
@@ -542,9 +546,9 @@ def test_weekly_overwrite_does_not_duplicate_the_period_row(session, period_prof
 def test_commit_counts_are_reported_for_periods(session, period_profile, monkeypatch):
     _frozen(monkeypatch)
     first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor="robert", accept_errors=False)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
     again = do_preview(session, WEEKLY_CSV + "\n", filename="w5.csv", profile_code="eda_period")
-    batch = commit_import(session, again.batch.id, actor="robert", accept_errors=False)
+    batch = commit_import(session, again.batch.id, actor=REVIEWER, accept_errors=False)
     log = session.scalars(
         select(AuditLog).where(AuditLog.object_id == str(batch.id),
                                AuditLog.action == "import.commit")).one()
@@ -574,7 +578,7 @@ def test_contract_inserts_are_batched(session, profile):
 
     event.listen(session.get_bind(), "before_cursor_execute", record)
     try:
-        commit_import(session, batch.id, actor="robert", accept_errors=False)
+        commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
     finally:
         event.remove(session.get_bind(), "before_cursor_execute", record)
 
@@ -594,14 +598,14 @@ def test_weekly_batch_without_a_period_is_rejected_not_500(session, profile):
                     {"i": batch.id})
     session.commit()
     with pytest.raises(ImportRejected, match="期間"):
-        commit_import(session, batch.id, actor="robert", accept_errors=False)
+        commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
 
 
 def test_flash_counts_exclude_unidentifiable_rows(session, profile):
     """缺 trade_date 的列進不了合約表，不能算在「收進 N 列」裡。"""
     text_csv = CSV_OK + "dan@example.com,0012348,70.00,\n"
     batch = do_preview(session, text_csv, filename="partial.csv").batch
-    commit_import(session, batch.id, actor="robert", accept_errors=False)
+    commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
     log = session.scalars(
         select(AuditLog).where(AuditLog.object_id == str(batch.id),
                                AuditLog.action == "import.commit")).one()
@@ -621,7 +625,7 @@ def test_duplicate_new_contract_in_one_batch_is_counted(session, profile):
         "b@example.com,0012345,999.00,2026-04-01\n"
     )
     batch = do_preview(session, text, filename="dup.csv").batch
-    commit_import(session, batch.id, actor="robert", accept_errors=False)
+    commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
     log = session.scalars(
         select(AuditLog).where(AuditLog.object_id == str(batch.id),
                                AuditLog.action == "import.commit")).one()
@@ -661,3 +665,34 @@ def test_discarding_the_last_batch_removes_the_file(session, profile):
     sha = batch.file_sha256
     discard_import(session, batch.id, actor="robert")
     assert session.get(ImportFile, sha) is None
+
+
+def test_uploader_cannot_commit_their_own_batch(session, profile):
+    """權責分離：一個人從頭到尾把數字推進正式資料，這是唯一的閘門。"""
+    batch = do_preview(session, CSV_OK).batch
+
+    with pytest.raises(ImportRejected) as exc:
+        commit_import(session, batch.id, actor=UPLOADER, accept_errors=False)
+    assert "自己上傳的" in str(exc.value)
+    assert session.get(ImportBatch, batch.id).status == "parsed"
+
+
+def test_separation_of_duties_applies_to_admins_too(session, profile):
+    """擋的是流程不是信任 —— 系統管理也不能審自己的批次。
+
+    actor 是 username，不帶角色；service 層看不到也不該看到角色，
+    「誰能按這個按鈕」是路由的 require_perm 在管的事。
+    """
+    batch = do_preview(session, CSV_OK, filename="admin.csv").batch
+    with pytest.raises(ImportRejected):
+        commit_import(session, batch.id, actor=UPLOADER, accept_errors=False)
+
+
+def test_uploader_can_still_discard_their_own_batch(session, profile):
+    """丟棄的是還沒入帳的解析結果，沒有重複入帳的風險，不該擋。
+
+    擋了反而是檔傳錯的人自己收不回來。
+    """
+    batch = do_preview(session, CSV_OK, filename="oops.csv").batch
+    discard_import(session, batch.id, actor=UPLOADER)
+    assert session.get(ImportBatch, batch.id) is None

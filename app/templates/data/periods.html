@@ -5,9 +5,17 @@
 <h1>週表</h1>
 <p class="hint">每一期（週六～週五）發放的紅利。同一張合約每個月會再出現一次，所以一列是「合約 + 期間」。</p>
 
-{{ filter_bar(fields, values, errors, options, export_path) }}
+{{ filter_bar(fields, values, errors, options, export_path, amount_fields) }}
 {% include "data/_periods_table.html" %}
 
-<p class="hint">Excel 依紅利日分成多張工作表（一天一張）；CSV 是單一檔案，依紅利日排序並多一欄紅利日。匯出沿用目前的篩選條件。</p>
+<p class="hint">
+  匯出的是 CRM 批次出入金格式（<code>direction,target,user_email,account_number,amount,principal_channel,note</code>），
+  沿用目前的篩選條件。金額取上面選的那一欄：正數出 <code>credit</code>、負數出 <code>debit</code>，一律以 USD 計、兩位小數；
+  <code>target</code> 固定 <code>trading</code>（帳號填買入帳號、email 留空），<code>principal_channel</code> 固定 <code>profit</code>。
+  金額是空的或 0 的列不會出現在檔案裡。
+</p>
+<p class="hint warn">
+  這個檔還沒有批次登記與防重 —— 同一筆錢按兩次就是兩份一樣的檔，上傳 CRM 兩次會重複入帳，CRM 那邊不會擋。
+</p>
 <script src="/static/filters.js?v={{ static_version }}" defer></script>
 {% endblock %}

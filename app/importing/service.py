@@ -239,6 +239,16 @@ def commit_import(
     if batch.status != "parsed":
         raise ImportRejected(f"批次 #{batch_id} 狀態是 {batch.status}，不能匯入。")
 
+    # 權責分離：一個人從頭到尾把錯的數字推進正式資料，這是唯一的閘門。
+    # 系統管理也擋 —— 擋的是流程不是信任。丟棄（discard_import）不擋，
+    # 那只是丟掉還沒入帳的解析結果，沒有重複入帳的風險
+    if batch.uploaded_by == actor:
+        raise ImportRejected(
+            f"批次 #{batch_id} 是你自己上傳的，要由另一個人確認匯入。"
+            "系統上目前只有你一個人的話，先到「帳號管理」開一個有「確認匯入」"
+            "權限的帳號（審核主管或系統管理）。"
+        )
+
     # 有錯誤列時要操作者明確表態，避免「成功匯入」四個字蓋掉沒進來的資料
     if batch.error_rows and not accept_errors:
         raise ImportRejected(

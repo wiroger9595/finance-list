@@ -31,6 +31,8 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 
+from app.permissions import VIEWER, has_perm
+
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -70,7 +72,18 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     display_name: Mapped[str] = mapped_column(String(128))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # 預設是最小權限而不是最大：任何途徑塞進來的帳號，忘了指定角色也不會
+    # 一上來就能按下確認匯入
+    role: Mapped[str] = mapped_column(String(16), default=VIEWER, server_default=VIEWER)
+    # admin 重設別人密碼就等於能冒用那個人繞過權責分離。擋不住，但可以讓
+    # 真正的持有者下次登入必定發現密碼被動過
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("0")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    def can(self, perm: str) -> bool:
+        return has_perm(self.role, perm)
 
 
 class AuditLog(Base):
@@ -187,6 +200,11 @@ class ImportBatch(Base):
     ok_rows: Mapped[int] = mapped_column(Integer, default=0)
     error_rows: Mapped[int] = mapped_column(Integer, default=0)
 
+    # 只有 FK 欄位、沒有 relationship 的話，unit of work 不知道兩張表有先後，
+    # 同一個 flush 裡會先插 import_batch 再插 source_profile —— 正式環境
+    # （PRAGMA foreign_keys=ON）就是 FOREIGN KEY constraint failed
+    profile: Mapped[SourceProfile] = relationship()
+
     errors: Mapped[list["ImportError"]] = relationship(
         back_populates="batch", cascade="all, delete-orphan", order_by="ImportError.row_number"
     )
@@ -285,6 +303,11 @@ class Contract(Base):
     fx_rate: Mapped[str | None] = mapped_column(String(32))
     first_seen_batch_id: Mapped[int | None] = mapped_column(ForeignKey("import_batch.id"))
     last_seen_batch_id: Mapped[int | None] = mapped_column(ForeignKey("import_batch.id"))
+    # 這張合約【最近一次】出現在哪一次匯出裡（與 BonusPeriod 同一套語意）。
+    # 總表匯出的是合約本身的資料，不是出入金 —— 這兩欄回答的是「這些客戶資料
+    # 被誰帶走過」，不是「這筆錢付過了沒」。
+    export_code: Mapped[str | None] = mapped_column(String(32), index=True)
+    export_file_name: Mapped[str | None] = mapped_column(String(128), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -320,7 +343,94 @@ class BonusPeriod(Base):
     batch_id: Mapped[int] = mapped_column(ForeignKey("import_batch.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
+    # 這一期【最近一次】出現在哪一次匯出裡。「出過沒」要問 ExportLine ——
+    # 這兩欄放不下第二次（見 ExportLine 的說明），只用來在畫面上快速顯示。
+    #
+    # 標記放在這一層而不是 contract：同一張合約每個月都會再有一期，寫在合約上
+    # 第二期就會蓋掉第一期，之後再也分不出哪一期出過。
+    #
+    # 兩欄並存是刻意的：export_code 指向 export_record.code，join 得到那次匯出的
+    # 筆數、總額、有沒有確認上傳；export_file_name 是人手上真正拿到的那個檔名，
+    # 拿著檔案回頭查是哪一批時靠它。
+    #
+    # 沒有 DB 層的 FK 約束：SQLite 不支援對既有表 ALTER 加 FK，只能整張重建，
+    # 而 libsql 的 DDL 不在交易裡 —— 重建到一半失敗會留下壞掉的表。這張表有
+    # 真實資料，不值得為了約束冒這個險。關聯的正確性由 app/routes/data.py
+    # 那一處寫入負責：兩欄一起寫，來源都是同一個 ExportRecord。
+    export_code: Mapped[str | None] = mapped_column(String(32), index=True)
+    export_file_name: Mapped[str | None] = mapped_column(String(128), index=True)
+
     contract: Mapped[Contract] = relationship(back_populates="periods")
+
+
+class ExportRecord(Base):
+    """一次匯出。
+
+    匯入有 import_batch，匯出也要有對應的紀錄 —— 資料帶走的是客戶帳號與金額，
+    「誰、什麼時候、帶走了哪一批、多少錢」必須在畫面上問得出來，而不是去翻
+    audit_log 的 JSON。
+
+    這張表是需求第 6 節 crm_batch 的地基：編號、內容雜湊、筆數、總金額、
+    產生時間都在這裡了。還沒有的是「每一列綁定來源資料」與據此而來的跨批次
+    防重 —— 那要等 crm_movement，所以現在 confirmed 只是一個人工註記，
+    不會阻止任何人再匯出一次同樣的錢。
+    """
+
+    __tablename__ = "export_record"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # EX-20261223-001。日期與序號都在裡面
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    # 實際送出去的檔名，帶到秒的 timestamp：crm-20261223-174512-001.csv。
+    # 唯一 —— 週表的每一列靠它指回「我是在哪一份檔裡被送出去的」
+    file_name: Mapped[str] = mapped_column(String(128), unique=True)
+    # crm = 七欄的 CRM 出入金格式；data = 給人看的資料匯出
+    kind: Mapped[str] = mapped_column(String(16), index=True)
+    source: Mapped[str] = mapped_column(String(32))
+    file_format: Mapped[str] = mapped_column(String(8))
+    # 只有 crm 有意義：這批錢取的是週表的哪一欄
+    amount_field: Mapped[str | None] = mapped_column(String(32))
+    row_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_micros: Mapped[int | None] = mapped_column(BigInteger)
+    # 內容雜湊而不是內容本身：要能回答「我手上這份檔是不是這筆紀錄產的」。
+    # 存內容是重複下載才需要的，等 crm_batch 再說
+    content_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    filters: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+
+    status: Mapped[str] = mapped_column(String(16), default="generated", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    created_by: Mapped[str] = mapped_column(String(64))
+    # 人工確認「這份已經上傳到 CRM 了」。需求第 6 節要求記下是誰、什麼時候
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    confirmed_by: Mapped[str | None] = mapped_column(String(64))
+
+
+class ExportLine(Base):
+    """一次匯出裡的一列：哪一次匯出、帶走了哪一筆來源資料的哪一個金額欄。
+
+    為什麼不能只靠 bonus_period 上那兩個欄位：那裡只放得下一次匯出。先用
+    「小計」匯出、再用「MT扣帳」匯出，第二次會把第一次的編號蓋掉 —— 第一批
+    的 ExportRecord 說它有 N 列，回頭卻一列也查不到。更糟的是反過來：小計
+    匯出後那些列已經是「已匯出」，操作者照提示用「只匯沒出過的」再匯 MT 扣帳，
+    那些列會被整批濾掉，錢就漏發了。
+
+    有了這張表，「出過沒」是針對 (來源列, 金額欄) 問的，兩個金額欄互不干擾。
+    這也是需求第 6 節「每一列綁定來源資料」的落點。
+    """
+
+    __tablename__ = "export_line"
+    __table_args__ = (
+        Index("ix_export_line_source", "source_kind", "source_id", "amount_field"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    export_code: Mapped[str] = mapped_column(String(32), index=True)
+    # period = bonus_period 的一列；contract = contract 的一列
+    source_kind: Mapped[str] = mapped_column(String(16))
+    source_id: Mapped[int] = mapped_column(Integer)
+    # 取的是哪個金額欄。總表匯出沒有金額欄的概念，是 NULL
+    amount_field: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Mt5Dispatch(Base):

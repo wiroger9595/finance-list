@@ -71,13 +71,19 @@
     timer = setTimeout(refresh, DEBOUNCE_MS);
   }
 
+  // 載入當下就同步一次。使用者可能直接開一個帶條件的網址（書籤、別人傳的
+  // 連結、重整）就按匯出 —— 那時還沒有任何 input/change 事件發生過，匯出
+  // 連結會停在「全部」，送出去的是整張表，而且整張表都會被蓋上匯出章。
+  syncLinks(query());
+
   form.addEventListener("input", schedule);
   form.addEventListener("change", refresh);      // 下拉與日期選完就直接送
   form.addEventListener("submit", (e) => { e.preventDefault(); refresh(); });
   form.querySelector("[data-clear]").addEventListener("click", () => {
     form.reset();
-    for (const input of form.querySelectorAll("input")) input.value = "";
-    for (const select of form.querySelectorAll("select")) select.value = "";
+    for (const input of form.querySelectorAll("input:not([data-keep])")) input.value = "";
+    // data-keep 的欄位不是篩選條件，是匯出要用的設定，清掉只會讓人困惑
+    for (const select of form.querySelectorAll("select:not([data-keep])")) select.value = "";
     refresh();
   });
 })();

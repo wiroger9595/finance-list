@@ -51,11 +51,16 @@ def static_version() -> str:
     return str(int(newest))
 
 
-def render(request: Request, name: str, context: dict[str, Any] | None = None):
+def render(
+    request: Request,
+    name: str,
+    context: dict[str, Any] | None = None,
+    status_code: int = 200,
+):
     payload: dict[str, Any] = {
         "request": request,
         "flashes": pop_flashes(request),
         "static_version": static_version(),
     }
     payload.update(context or {})
-    return templates.TemplateResponse(request, name, payload)
+    return templates.TemplateResponse(request, name, payload, status_code=status_code)

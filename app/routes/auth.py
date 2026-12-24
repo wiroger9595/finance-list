@@ -7,9 +7,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 
+from app import users
 from app.audit import record_action
 from app.auth import (
     DbSession,
+    LoggedInUser,
     authenticate,
     get_current_user,
     login_session,
@@ -60,14 +62,52 @@ async def login(
     login_session(request, user)
     record_action(session, actor=user.username, action="auth.login")
     session.commit()
+    if user.must_change_password:
+        return RedirectResponse("/password", status_code=303)
     return RedirectResponse(target, status_code=303)
 
 
+@router.get("/password")
+async def password_form(request: Request, user: LoggedInUser):
+    # 用 LoggedInUser 不用 CurrentUser：被要求改密碼的人會被 CurrentUser
+    # 攔下來導回這一頁，變成無窮迴圈
+    return render(request, "auth/password.html", {"user": user})
+
+
+@router.post("/password")
+async def change_password(
+    request: Request,
+    session: DbSession,
+    user: LoggedInUser,
+    old_password: Annotated[str, Form()],
+    new_password: Annotated[str, Form()],
+):
+    try:
+        users.change_own_password(session, user, old=old_password, new=new_password)
+        session.commit()
+    except users.UserRejected as exc:
+        session.rollback()
+        flash(request, str(exc), "error")
+        return render(request, "auth/password.html", {"user": user})
+
+    # 重發自己這張 cookie：指紋跟著新的 password_hash 走，不然下一個請求
+    # 會被 get_current_user 當成舊 cookie 踢掉。其他裝置上的 session 就是
+    # 要這樣失效的，只有操作中的這一張要補回來
+    login_session(request, user)
+    flash(request, "密碼已更新。", "success")
+    return RedirectResponse("/", status_code=303)
+
+
 @router.post("/logout")
-async def logout(request: Request, session: DbSession):
-    user = request.session.get("user_id")
-    if user:
-        record_action(session, actor=str(user), action="auth.logout")
+async def logout(
+    request: Request,
+    session: DbSession,
+    user: Annotated[User | None, Depends(get_current_user)],
+):
+    # 稽核一律記 username —— 記 session 裡那個數字 id 的話，這一種紀錄就跟
+    # 其他動作對不起來，帳號改名或刪掉之後更是再也解不出是誰
+    if user is not None:
+        record_action(session, actor=user.username, action="auth.logout")
         session.commit()
     logout_session(request)
     return RedirectResponse("/login", status_code=303)

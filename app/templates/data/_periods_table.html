@@ -4,7 +4,7 @@
     <th>期間</th><th>進場日期</th><th>買入帳號</th><th>姓名</th>
     <th class="num">金額(US$)</th><th class="num">紅利</th><th class="num">7 日內紅利</th>
     <th class="num">三趴紅利</th><th class="num">進場耗損</th><th class="num">小計</th>
-    <th class="num">MT扣帳</th>
+    <th class="num">MT扣帳</th><th>已匯出</th>
   </tr></thead>
   <tbody>
   {% for p in rows %}
@@ -17,9 +17,17 @@
     {% for value in (p.bonus, p.bonus_7day, p.bonus_3pct, p.entry_cost, p.subtotal, p.mt_debit) %}
     <td class="num">{% if value is not none %}{{ value | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
     {% endfor %}
+    {# 空白就是還沒進過任何一次匯出 —— 這是目前唯一看得出「出過沒」的地方。
+       編號在上（對得回 /exports），檔名在下（對得回手上那個檔） #}
+    <td class="mono">
+      {%- set seen = exported_map.get(p.id) -%}
+      {%- if seen -%}
+      {{ seen[0] }}<div class="hint">{{ seen[1] }}</div>
+      {%- else -%}<span class="not-exported">尚未匯出</span>{%- endif -%}
+    </td>
   </tr>
   {% else %}
-  <tr><td colspan="11" class="empty">{% if values %}沒有符合條件的期間發放。{% else %}還沒有任何期間發放。{% endif %}</td></tr>
+  <tr><td colspan="12" class="empty">{% if values %}沒有符合條件的期間發放。{% else %}還沒有任何期間發放。{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>

@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}帳號管理 · Finance List{% endblock %}
+{% block content %}
+<h1>帳號與權限</h1>
+<p class="hint">
+  權責分離：上傳資料的人不能自己確認匯入，必須由另一個有「審核主管」或「系統管理」權限的人按下去。
+  所以系統至少要有兩個人。
+</p>
+
+<table>
+  <thead><tr><th>帳號</th><th>顯示名稱</th><th>角色</th><th>狀態</th><th>建立時間</th><th>操作</th></tr></thead>
+  <tbody>
+  {% for a in accounts %}
+  <tr>
+    <td>{{ a.username }}{% if a.username == user.username %} <span class="hint">（你）</span>{% endif %}</td>
+    <td>{{ a.display_name }}</td>
+    <td>
+      <form method="post" action="/users/{{ a.id }}/role" class="row">
+        <select name="role">
+          {% for slug, label in role_names.items() %}
+          <option value="{{ slug }}" {% if a.role == slug %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+        <button class="link" type="submit">改角色</button>
+      </form>
+    </td>
+    <td>
+      {% if a.is_active %}啟用{% else %}<span class="hint">已停用</span>{% endif %}
+      {% if a.must_change_password %}<span class="hint">· 待改密碼</span>{% endif %}
+    </td>
+    <td>{{ a.created_at | dt }}</td>
+    <td>
+      <form method="post" action="/users/{{ a.id }}/active" class="row">
+        {% if a.is_active %}
+        <button class="link" type="submit">停用</button>
+        {% else %}
+        <input type="hidden" name="active" value="1">
+        <button class="link" type="submit">啟用</button>
+        {% endif %}
+      </form>
+      <form method="post" action="/users/{{ a.id }}/password" class="row">
+        <input type="password" name="password" placeholder="新密碼" minlength="{{ min_password_length }}" required>
+        <button class="link" type="submit">重設密碼</button>
+      </form>
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="empty">還沒有任何帳號。</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<div class="card">
+  <h2>新增帳號</h2>
+  <form method="post" action="/users" class="row">
+    <label>帳號<input name="username" required pattern="[A-Za-z0-9_\-.]+"></label>
+    <label>顯示名稱<input name="display_name" required></label>
+    <label>角色
+      <select name="role">
+        {% for slug, label in role_names.items() %}
+        <option value="{{ slug }}">{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>初始密碼<input type="password" name="password" minlength="{{ min_password_length }}" required></label>
+    <button type="submit">新增</button>
+  </form>
+  <p class="hint">
+    初始密碼請當面或私訊交給本人 —— 他第一次登入時系統會要求他自己改掉，
+    改完之後你就不知道他的密碼了。
+  </p>
+</div>
+{% endblock %}

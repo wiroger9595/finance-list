@@ -9,5 +9,9 @@
     <label>密碼<input type="password" name="password" autocomplete="current-password" required></label>
     <button type="submit">登入</button>
   </form>
+  {# 不列出管理員是誰：登入頁誰都打得開，列了等於免費送一份「該攻擊誰」的名單 #}
+  <p class="hint">
+    忘記密碼？請聯絡系統管理員重設。重設後你第一次登入會被要求自己設定新密碼。
+  </p>
 </div>
 {% endblock %}

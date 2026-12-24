@@ -1,12 +1,19 @@
 {# 篩選列。控制項依 FilterField.kind 產生，兩個頁面共用同一份。
    加一個篩選欄位只要改路由的欄位定義，這裡不用動。 #}
-{% macro filter_bar(fields, values, errors, options, export_path) %}
+{% macro filter_bar(fields, values, errors, options, export_path, amount_fields=None) %}
 <form class="filters" data-filters autocomplete="off">
   {% for f in fields %}
-  <div class="field {% if f.kind == 'text' or f.kind == 'select' %}one{% else %}two{% endif %}">
+  <div class="field {% if f.kind in ('text', 'select', 'presence') %}one{% else %}two{% endif %}">
     <label>{{ f.label }}</label>
     {% if f.kind == 'text' %}
       <input name="{{ f.name }}" value="{{ values.get(f.name, '') }}" placeholder="包含…">
+    {% elif f.choices %}
+      <select name="{{ f.name }}">
+        <option value="">全部</option>
+        {% for value, label in f.choices %}
+        <option value="{{ value }}" {% if values.get(f.name) == value %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
     {% elif f.kind == 'select' %}
       <select name="{{ f.name }}">
         <option value="">全部</option>
@@ -33,6 +40,19 @@
     {% endfor %}
   </div>
   {% endfor %}
+
+  {% if amount_fields %}
+  {# 匯出的是 CRM 出入金格式，金額取哪一欄由這裡決定。data-keep：按「清除」時
+     不要連它一起清掉，否則清完就不知道待會匯出的是哪一筆錢。 #}
+  <div class="field one">
+    <label>出入金金額取</label>
+    <select name="amount_field" data-keep>
+      {% for key, label in amount_fields %}
+      <option value="{{ key }}" {% if values.get('amount_field') == key %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  {% endif %}
 
   <div class="field actions">
     <label>&nbsp;</label>

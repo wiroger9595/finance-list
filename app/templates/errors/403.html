@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}權限不足 — Finance List{% endblock %}
+
+{% block content %}
+<div class="empty">
+  <h1>權限不足</h1>
+  <p>你的角色沒有執行這個動作的權限。需要的是 <code>{{ perm }}</code>。</p>
+  <p>這次嘗試已記在稽核紀錄裡。要開通的話找系統管理員。</p>
+  <p><a href="/">回首頁</a></p>
+</div>
+{% endblock %}

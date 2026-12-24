@@ -8,6 +8,27 @@ from app.models import ImportBatch, SourceProfile
 CSV_OK = "客戶信箱,金額\nalice@example.com,100.00\nbob@example.com,50.5\n"
 
 
+@pytest.fixture
+def reviewer(make_user):
+    """權責分離：上傳的人不能自己確認匯入，所以每條走到 commit 的流程都需要第二個人。"""
+    return make_user("wendy", role="reviewer")
+
+
+def commit_batch(client, batch_id, *, follow_redirects=False, **data):
+    """換成審核者登入、按下確認，再換回上傳者。
+
+    直接用上傳者的身分 POST 會被權責分離擋掉 —— 那正是它存在的意義。
+    """
+    client.post("/logout")
+    login(client, username="wendy")
+    response = client.post(
+        f"/imports/{batch_id}/commit", data=data, follow_redirects=follow_redirects
+    )
+    client.post("/logout")
+    login(client)
+    return response
+
+
 def login(client, username="robert", password="correct-horse-battery"):
     return client.post(
         "/login", data={"username": username, "password": password}, follow_redirects=False
@@ -99,7 +120,7 @@ def upload(client, text=CSV_OK, filename="eda.csv"):
     return upload_to(client, "eda_daily", text, filename)
 
 
-def test_full_flow_from_mapping_to_committed_import(client, user, session):
+def test_full_flow_from_mapping_to_committed_import(client, user, session, reviewer):
     login(client)
     setup_profile(client)
 
@@ -116,17 +137,17 @@ def test_full_flow_from_mapping_to_committed_import(client, user, session):
     assert "100.00" in preview.text  # 金額還原成 USD，不是 100000000
 
     batch_id = int(batch_url.rsplit("/", 1)[1])
-    committed = client.post(f"/imports/{batch_id}/commit", follow_redirects=True)
+    committed = commit_batch(client, batch_id, follow_redirects=True)
     assert "已匯入" in committed.text
     assert session.get(ImportBatch, batch_id).status == "committed"
 
 
-def test_uploading_the_same_file_again_is_refused_with_a_message(client, user):
+def test_uploading_the_same_file_again_is_refused_with_a_message(client, user, reviewer):
     login(client)
     setup_profile(client)
     batch_url = upload(client).headers["location"]
     batch_id = int(batch_url.rsplit("/", 1)[1])
-    client.post(f"/imports/{batch_id}/commit", follow_redirects=False)
+    commit_batch(client, batch_id)
 
     response = upload(client, filename="eda-重寄.csv")
     assert response.headers["location"] == "/imports"
@@ -199,11 +220,11 @@ def upload_contract(client, text=CONTRACT_CSV, filename="w.csv"):
 
 def commit_at(client, batch_url, **data):
     batch_id = int(batch_url.rsplit("/", 1)[1])
-    client.post(f"/imports/{batch_id}/commit", data=data, follow_redirects=False)
+    commit_batch(client, batch_id, **data)
     return batch_id
 
 
-def test_preview_page_shows_row_status_summary(client, user):
+def test_preview_page_shows_row_status_summary(client, user, reviewer):
     login(client)
     setup_contract_profile(client)
     commit_at(client, upload_contract(client).headers["location"])
@@ -215,7 +236,7 @@ def test_preview_page_shows_row_status_summary(client, user):
     assert "新增 1 列" in page.text
 
 
-def test_conflict_row_offers_an_overwrite_checkbox(client, user):
+def test_conflict_row_offers_an_overwrite_checkbox(client, user, reviewer):
     login(client)
     setup_contract_profile(client)
     commit_at(client, upload_contract(client).headers["location"])
@@ -227,7 +248,7 @@ def test_conflict_row_offers_an_overwrite_checkbox(client, user):
     assert "22168@2026-12-21" in page.text
 
 
-def test_conflict_does_not_block_committing(client, user, session):
+def test_conflict_does_not_block_committing(client, user, session, reviewer):
     from app.models import Contract
 
     login(client)
@@ -237,13 +258,13 @@ def test_conflict_does_not_block_committing(client, user, session):
     changed = CONTRACT_CSV.replace("100.00", "999.00")
     url = upload_contract(client, changed, "w-changed2.csv").headers["location"]
     batch_id = int(url.rsplit("/", 1)[1])
-    response = client.post(f"/imports/{batch_id}/commit", follow_redirects=True)
+    response = commit_batch(client, batch_id, follow_redirects=True)
     assert "已匯入" in response.text
     # 沒勾選就不覆蓋
     assert 999_000_000 not in {c.amount_usd for c in session.query(Contract).all()}
 
 
-def test_checked_conflict_is_overwritten(client, user, session):
+def test_checked_conflict_is_overwritten(client, user, session, reviewer):
     from app.models import Contract
 
     login(client)
@@ -349,13 +370,13 @@ def test_committed_batch_shows_what_it_actually_took(client, user):
     setup_contract_profile(client)
     url = upload_contract(client).headers["location"]
     batch_id = int(url.rsplit("/", 1)[1])
-    client.post(f"/imports/{batch_id}/commit", follow_redirects=False)
+    commit_batch(client, batch_id)
 
     page = client.get(url)
     assert "新增 2 列" in page.text
 
 
-def test_conflicts_beyond_the_display_limit_are_called_out(client, user, monkeypatch):
+def test_conflicts_beyond_the_display_limit_are_called_out(client, user, monkeypatch, reviewer):
     """衝突列超出顯示上限時，數字看得到但沒有勾選框可以勾 —— 要講出來。"""
     login(client)
     setup_contract_profile(client)
@@ -383,7 +404,7 @@ def upload_period(client, text=PERIOD_CSV, filename="wk.csv"):
     return upload_to(client, "wk2", text, filename)
 
 
-def test_weekly_conflict_checkbox_carries_the_period(client, user, session):
+def test_weekly_conflict_checkbox_carries_the_period(client, user, session, reviewer):
     """週表的身分是三元組（帳號, 進場日, 期間起日）。
 
     checkbox 只送前兩段的話，比對永遠不相等 —— 而那個二元組剛好是合約鍵，
@@ -457,3 +478,20 @@ def test_notes_are_shown_on_the_profile_page(client, user, session):
                       "notes": "標題在第 3 列", "is_active": "1"},
                 follow_redirects=False)
     assert "標題在第 3 列" in client.get("/mappings/w-note").text
+
+
+def test_login_page_tells_you_what_to_do_when_you_forget(client):
+    """沒有自助重設，所以登入頁至少要講清楚該找誰 —— 不然使用者就卡在那裡。"""
+    page = client.get("/login").text
+
+    assert "忘記密碼" in page
+    assert "系統管理員" in page
+
+
+def test_login_page_does_not_name_the_administrators(client, make_user):
+    """誰都打得開這頁，列出管理員等於送一份「該攻擊誰」的名單。"""
+    make_user("adam", role="admin")
+    page = client.get("/login").text
+
+    assert "adam" not in page
+    assert "Adam" not in page

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 
-from app.auth import CurrentUser, DbSession
+from app.auth import DbSession, require_perm
 from app.contracts import RowStatus
 from app.periods import parse_period_from_sheet_name
 from app.importing.service import (
@@ -25,6 +25,7 @@ from app.models import (
     ImportError as ImportErrorRow,
     RawRecord,
     SourceProfile,
+    User,
 )
 from app.web import flash, render
 
@@ -36,7 +37,7 @@ MAX_ERRORS_SHOWN = 500
 
 
 @router.get("")
-async def list_imports(request: Request, session: DbSession, user: CurrentUser):
+async def list_imports(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("import.view"))]):
     batches = session.scalars(
         select(ImportBatch).order_by(ImportBatch.uploaded_at.desc()).limit(200)
     ).all()
@@ -54,7 +55,7 @@ async def list_imports(request: Request, session: DbSession, user: CurrentUser):
 async def upload(
     request: Request,
     session: DbSession,
-    user: CurrentUser,
+    user: Annotated[User, Depends(require_perm("import.upload"))],
     profile_code: Annotated[str, Form()],
     file: Annotated[UploadFile, File()],
 ):
@@ -94,7 +95,7 @@ async def upload(
 
 
 @router.get("/{batch_id}")
-async def batch_detail(request: Request, session: DbSession, user: CurrentUser, batch_id: int):
+async def batch_detail(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("import.view"))], batch_id: int):
     batch = session.get(ImportBatch, batch_id)
     if batch is None:
         flash(request, f"找不到批次 #{batch_id}。", "error")
@@ -192,7 +193,7 @@ async def batch_detail(request: Request, session: DbSession, user: CurrentUser, 
 async def commit(
     request: Request,
     session: DbSession,
-    user: CurrentUser,
+    user: Annotated[User, Depends(require_perm("import.commit"))],
     batch_id: int,
     accept_errors: Annotated[str | None, Form()] = None,
     overwrite: Annotated[list[str], Form()] = [],
@@ -224,7 +225,7 @@ async def commit(
 
 
 @router.post("/{batch_id}/discard")
-async def discard(request: Request, session: DbSession, user: CurrentUser, batch_id: int):
+async def discard(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("import.discard"))], batch_id: int):
     try:
         discard_import(session, batch_id, actor=user.username)
     except ImportRejected as exc:

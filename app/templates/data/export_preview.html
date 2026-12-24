@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}確認匯出 · Finance List{% endblock %}
+{% block content %}
+<p class="crumb"><a href="{{ back_url }}">← 回{{ back_label }}</a></p>
+<h1>確認匯出 <small>{{ subtitle }}</small></h1>
+<p class="hint">
+  按下「確認並下載」才會真的產檔、登記匯出紀錄、在來源列蓋上編號。
+  在這一頁離開不會留下任何痕跡。
+</p>
+
+<div class="card">
+  <table class="plain">
+    {% for label, value in summary %}
+    <tr><th>{{ label }}</th><td>{{ value }}</td></tr>
+    {% endfor %}
+  </table>
+</div>
+
+{% if truncated %}
+<p class="hint warn">
+  符合條件的資料超過一次匯出的上限（{{ export_limit }} 列），這份檔只會包含前 {{ export_limit }} 列。
+  其餘的列不會進檔、也不會被標成已匯出 —— 請縮小篩選範圍分批匯出。
+</p>
+{% endif %}
+
+{% if problems %}
+<div class="card">
+  <h2 class="bad">有 {{ problem_count }} 列不符合 CRM 的欄位規則，不能匯出</h2>
+  <table>
+    <thead><tr><th>列</th><th>帳號</th><th>原因</th></tr></thead>
+    <tbody>
+    {% for index, movement, reasons in problems %}
+    <tr>
+      <td class="num">{{ index }}</td>
+      <td>{{ movement.account_number or '（空白）' }}</td>
+      <td class="bad">{{ reasons | join('；') }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if problem_count > problems | length %}
+  <p class="hint">另有 {{ problem_count - (problems | length) }} 列有問題，未全部列出。</p>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if already %}
+<div class="card">
+  <h2>⚠ 其中 {{ already_count }} 列先前已經匯出過</h2>
+  <p class="hint warn">{{ already_warning }}</p>
+  <table>
+    <thead><tr><th>資料</th><th>先前的匯出</th></tr></thead>
+    <tbody>
+    {% for label, code, file_name in already %}
+    <tr>
+      <td>{{ label }}</td>
+      <td class="mono">{{ code }}<div class="hint">{{ file_name }}</div></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if already_count > already | length %}
+  <p class="hint">另有 {{ already_count - (already | length) }} 列也出過，未全部列出。</p>
+  {% endif %}
+  <p><a class="button" href="{{ exclude_url }}">排除這 {{ already_count }} 列，只匯出沒出過的</a></p>
+</div>
+{% endif %}
+
+<h2>內容預覽（前 {{ preview_rows | length }} 列，共 {{ row_count }} 列）</h2>
+<div class="scroll">
+<table>
+  <thead><tr>{% for c in columns %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for row in preview_rows %}
+  <tr>{% for cell in row %}<td class="mono">{{ cell if cell is not none else '' }}</td>{% endfor %}</tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+
+{% if not user.can('export.run') %}
+<p class="hint">你的角色可以看這份預覽，但不能產出檔案。</p>
+{% else %}
+<form method="post" action="{{ action_url }}" class="row" style="margin-top:16px">
+  {% for name, value in form_fields %}
+  <input type="hidden" name="{{ name }}" value="{{ value }}">
+  {% endfor %}
+  {% if problems %}
+  <button type="submit" disabled>確認並下載</button>
+  <span class="hint">先修正上面的錯誤列才能匯出。</span>
+  {% else %}
+  <button type="submit">確認並下載</button>
+  {% endif %}
+  <a class="button" href="{{ back_url }}">取消</a>
+</form>
+{% endif %}
+{% endblock %}

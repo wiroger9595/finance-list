@@ -8,12 +8,12 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Form, Request
+from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy import func, select
 
 from app.audit import record_action
-from app.auth import CurrentUser, DbSession
+from app.auth import DbSession, require_perm
 from app.errors import is_unique_violation
 from app.importing.mapper import TRANSFORMS
 from app.importing.parser import EXCEL_KINDS
@@ -23,14 +23,14 @@ FILE_KINDS = ("csv",) + EXCEL_KINDS
 # 這個來源的每列是什麼。commit 靠它決定寫進 contract 還是 bonus_period
 RECORD_KINDS = ("contract", "bonus_period")
 RECORD_KIND_LABELS = {"contract": "合約（總表）", "bonus_period": "期間發放（週表）"}
-from app.models import FieldMapping, ImportBatch, SourceProfile
+from app.models import FieldMapping, ImportBatch, SourceProfile, User
 from app.web import flash, render
 
 router = APIRouter(prefix="/mappings")
 
 
 @router.get("")
-async def list_profiles(request: Request, session: DbSession, user: CurrentUser):
+async def list_profiles(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("mapping.view"))]):
     profiles = session.scalars(select(SourceProfile).order_by(SourceProfile.name)).all()
     counts = dict(
         session.execute(
@@ -57,7 +57,7 @@ async def list_profiles(request: Request, session: DbSession, user: CurrentUser)
 async def create_profile(
     request: Request,
     session: DbSession,
-    user: CurrentUser,
+    user: Annotated[User, Depends(require_perm("mapping.edit"))],
     code: Annotated[str, Form()],
     name: Annotated[str, Form()],
     file_kind: Annotated[str, Form()],
@@ -117,7 +117,7 @@ async def create_profile(
 
 
 @router.get("/{code}")
-async def profile_detail(request: Request, session: DbSession, user: CurrentUser, code: str):
+async def profile_detail(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("mapping.view"))], code: str):
     profile = session.get(SourceProfile, code)
     if profile is None:
         flash(request, f"找不到來源格式「{code}」。", "error")
@@ -144,7 +144,7 @@ async def profile_detail(request: Request, session: DbSession, user: CurrentUser
 async def update_profile(
     request: Request,
     session: DbSession,
-    user: CurrentUser,
+    user: Annotated[User, Depends(require_perm("mapping.edit"))],
     code: str,
     name: Annotated[str, Form()],
     record_kind: Annotated[str, Form()],
@@ -188,7 +188,7 @@ async def update_profile(
 async def add_field(
     request: Request,
     session: DbSession,
-    user: CurrentUser,
+    user: Annotated[User, Depends(require_perm("mapping.edit"))],
     code: str,
     source_column: Annotated[str, Form()],
     target_field: Annotated[str, Form()],
@@ -232,7 +232,7 @@ async def add_field(
 
 @router.post("/{code}/fields/{field_id}/delete")
 async def delete_field(
-    request: Request, session: DbSession, user: CurrentUser, code: str, field_id: int
+    request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("mapping.edit"))], code: str, field_id: int
 ):
     mapping = session.get(FieldMapping, field_id)
     if mapping is None or mapping.profile_code != code:

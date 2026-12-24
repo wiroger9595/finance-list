@@ -27,8 +27,13 @@ RANGE_SUFFIXES = {"date_range": ("from", "to"), "money_range": ("min", "max"),
 class FilterField:
     name: str
     label: str
-    kind: str                  # text | date_range | money_range | number_range | select
+    # text | date_range | money_range | number_range | select | custom
+    # custom = 條件由呼叫端自己組（例如「這個金額欄出過沒」要 join 另一張表），
+    # 這裡只負責把控制項畫出來、把值解析出來
+    kind: str
     columns: tuple[str, ...]   # 要比對 model 的哪些欄位；text 可以指定多個
+    # 固定選項 (值, 顯示文字)。有給的話畫面就渲染成下拉，不必去 options 裡撈
+    choices: tuple[tuple[str, str], ...] = ()
 
 
 def _parse_one(kind: str, raw: str) -> Any:
@@ -85,6 +90,8 @@ def _column(models: Any, name: str):
 
 def apply_filters(stmt, fields: list[FilterField], values: Mapping[str, Any], models) -> Any:
     for field in fields:
+        if field.kind == "custom":
+            continue
         columns = [_column(models, c) for c in field.columns]
         if field.kind == "text":
             value = values.get(field.name)

@@ -29,6 +29,11 @@ _BONUS_DAY_DIGITS = re.compile(r"^每月\s*(\d+)\s*號$")
 # Excel 工作表名稱不接受這些字元，且上限 31 字
 _SHEET_FORBIDDEN = re.compile(r"[\[\]:*?/\\]")
 
+# 金額一律兩位小數。Excel 預設的 General 會把 50000.0 印成 50000、0.5 印成 0.5，
+# 同一欄上下兩列小數位不一樣，收到檔的人得自己對齊才看得出大小（需求第 8 節
+# 「金額小數位等格式要固定」）。
+MONEY_FORMAT = "0.00"
+
 
 def bonus_day_group(raw: object) -> str:
     """紅利日的分組名稱。空值歸「未分類」，不要讓它們消失。"""
@@ -67,11 +72,15 @@ def to_xlsx(
     wb = Workbook()
     wb.remove(wb.active)
     groups = _grouped(rows) or {EMPTY_SHEET: []}
+    # 欄位定義每份報表只有一份，欄號先算好，不要每列重算一次
+    money_columns = [i for i, (key, _) in enumerate(columns, start=1) if key in money_fields]
     for name, items in groups.items():
         ws = wb.create_sheet(_sheet_title(name))
         ws.append([label for _, label in columns])
         for row in items:
             ws.append([_display(row.get(key), key, money_fields) for key, _ in columns])
+            for column_index in money_columns:
+                ws.cell(row=ws.max_row, column=column_index).number_format = MONEY_FORMAT
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -98,5 +107,7 @@ def to_csv(
                     value = _display(raw, key, money_fields)
                     values.append("" if value is None else value)
             writer.writerow([name] + values)
-    # utf-8-sig：Excel 開 CSV 不加 BOM 會把中文變亂碼
+    # utf-8-sig：Excel 開 CSV 不加 BOM 會把中文變亂碼。
+    # 注意這是「給人用 Excel 開」的匯出；上傳 CRM 的批次出入金 CSV 規定是
+    # UTF-8 不帶 BOM（需求第 6 節），Phase 6 要另外寫，不能重用這個函式。
     return buf.getvalue().encode("utf-8-sig")

@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}匯出紀錄 · Finance List{% endblock %}
+{% block content %}
+<h1>匯出紀錄</h1>
+<p class="hint">每一次匯出都會登記在這裡。週表的每一列會記下自己出現在哪一個檔名裡，空白就是還沒匯出過；滑過編號可以看內容雜湊。</p>
+
+<p class="hint warn">
+  目前的防重只到「看得見」這一步：系統不會阻止同一筆錢被匯出兩次，上傳 CRM 兩次就會重複入帳。
+  上傳完請按「確認已上傳 CRM」，下次匯出前先看一眼這張表。
+</p>
+
+<table>
+  <thead><tr>
+    <th>編號</th><th>檔名</th><th>類型</th><th>來源</th><th>金額欄</th>
+    <th class="num">筆數</th><th class="num">淨額 (US$)</th>
+    <th>產生時間</th><th>產生者</th><th>狀態</th><th>確認</th>
+  </tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td title="內容雜湊 {{ r.content_sha256 }}">{{ r.code }}</td>
+    <td class="mono">{{ r.file_name }}</td>
+    <td>{{ kind_labels.get(r.kind, r.kind) }}</td>
+    <td>{{ source_labels.get(r.source, r.source) }}</td>
+    <td>{{ amount_labels.get(r.amount_field, "—") }}</td>
+    <td class="num">{{ r.row_count }}</td>
+    <td class="num">{% if r.total_micros is none %}—{% else %}{{ r.total_micros | usd }}{% endif %}</td>
+    <td>{{ r.created_at | dt }}</td>
+    <td>{{ r.created_by }}</td>
+    <td>
+      <span class="tag {{ 'committed' if r.status == 'confirmed' else 'parsed' }}">
+        {{ status_labels.get(r.status, r.status) }}
+      </span>
+      {% if r.confirmed_by %}<div class="hint">{{ r.confirmed_by }} · {{ r.confirmed_at | dt }}</div>{% endif %}
+    </td>
+    <td>
+      {% if r.kind == 'crm' and r.status != 'confirmed' and user.can('export.confirm') %}
+      <form method="post" action="/exports/{{ r.code }}/confirm">
+        <button class="link">確認已上傳 CRM</button>
+      </form>
+      {% else %}—{% endif %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="11" class="empty">還沒有匯出紀錄。</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if truncated %}<p class="hint">只顯示最近 {{ limit }} 筆。</p>{% endif %}
+{% endblock %}

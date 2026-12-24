@@ -3,7 +3,7 @@
 <table>
   <thead><tr>
     <th>進場日期</th><th>買入帳號</th><th>賣出帳號</th><th>姓名</th>
-    <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率</th>
+    <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率</th><th>已匯出</th>
   </tr></thead>
   <tbody>
   {% for c in rows %}
@@ -15,9 +15,16 @@
     <td class="num">{% if c.amount_usd is not none %}{{ c.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
     <td>{{ c.bonus_day or '—' }}</td>
     <td class="num">{{ c.fx_rate or '—' }}</td>
+    {# 編號在上（對得回 /exports），檔名在下（對得回手上那個檔） #}
+    <td class="mono">
+      {%- set seen = exported_map.get(c.id) -%}
+      {%- if seen -%}
+      {{ seen[0] }}<div class="hint">{{ seen[1] }}</div>
+      {%- else -%}<span class="not-exported">尚未匯出</span>{%- endif -%}
+    </td>
   </tr>
   {% else %}
-  <tr><td colspan="7" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
+  <tr><td colspan="8" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>
