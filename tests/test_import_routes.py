@@ -1,0 +1,105 @@
+"""匯入的對照閘門走得通。
+
+這裡只測流程接得起來；權限有沒有掛由 tests/test_rbac_routes.py 的覆蓋率
+測試自動盯著，不在這裡重複。
+"""
+
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import select
+
+from app.models import FieldMapping, ImportBatch, SourceProfile
+from tests.conftest import PASSWORD
+
+CSV = "客戶信箱,帳號,金額,日期\nalice@example.com,0012345,100.00,2026-04-01\n"
+
+
+@pytest.fixture
+def profile(session) -> SourceProfile:
+    p = SourceProfile(code="eda_daily", name="Eda 日檔", file_kind="csv", header_row=1)
+    session.add(p)
+    session.flush()
+    session.add_all([
+        FieldMapping(profile_code=p.code, source_column="客戶信箱", target_field="email",
+                     transform="email", sort_order=0),
+        FieldMapping(profile_code=p.code, source_column="帳號", target_field="buy_account",
+                     transform="account_no", sort_order=1),
+        FieldMapping(profile_code=p.code, source_column="金額", target_field="amount_usd",
+                     transform="money", sort_order=2),
+        FieldMapping(profile_code=p.code, source_column="日期", target_field="trade_date",
+                     transform="date", sort_order=3),
+    ])
+    session.commit()
+    return p
+
+
+@pytest.fixture
+def logged_in(client, make_user):
+    make_user("robert", role="admin")
+    client.post("/login", data={"username": "robert", "password": PASSWORD})
+    return client
+
+
+def _upload(client, body=CSV):
+    return client.post(
+        "/imports",
+        data={"profile_code": "eda_daily"},
+        files={"file": ("eda.csv", body.encode("utf-8"), "text/csv")},
+        follow_redirects=False,
+    )
+
+
+def _confirm(client, batch_id, **overrides):
+    data = {"pair_email": "客戶信箱", "pair_buy_account": "帳號",
+            "pair_amount_usd": "金額", "pair_trade_date": "日期"}
+    data.update(overrides)
+    return client.post(f"/imports/{batch_id}/mapping", data=data, follow_redirects=False)
+
+
+def test_upload_goes_to_the_mapping_page_not_the_preview(logged_in, profile, session):
+    response = _upload(logged_in)
+
+    batch = session.scalars(select(ImportBatch)).one()
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/imports/{batch.id}/mapping"
+
+
+def test_mapping_page_shows_the_columns_the_file_actually_has(logged_in, profile, session):
+    _upload(logged_in)
+    batch = session.scalars(select(ImportBatch)).one()
+
+    page = logged_in.get(f"/imports/{batch.id}/mapping")
+
+    assert page.status_code == 200
+    assert "客戶信箱" in page.text
+    assert "buy_account" in page.text
+
+
+def test_confirming_the_mapping_goes_to_the_preview(logged_in, profile, session):
+    _upload(logged_in)
+    batch = session.scalars(select(ImportBatch)).one()
+
+    response = _confirm(logged_in, batch.id)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/imports/{batch.id}"
+    assert session.get(ImportBatch, batch.id).status == "parsed"
+
+
+def test_a_rejected_mapping_comes_back_to_the_mapping_page(logged_in, profile, session):
+    _upload(logged_in)
+    batch = session.scalars(select(ImportBatch)).one()
+
+    response = _confirm(logged_in, batch.id, pair_buy_account="")
+
+    assert response.headers["location"] == f"/imports/{batch.id}/mapping"
+    assert session.get(ImportBatch, batch.id).status == "awaiting_mapping"
+
+
+def test_awaiting_mapping_batch_shows_on_the_list(logged_in, profile, session):
+    _upload(logged_in)
+
+    page = logged_in.get("/imports")
+
+    assert "待對照" in page.text

@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}欄位對照 · 批次 #{{ batch.id }}{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/imports">← 匯入紀錄</a></p>
+<h1>欄位對照 <small>批次 #{{ batch.id }}</small></h1>
+<p class="hint">
+  {{ batch.filename }}／來源格式「{{ profile.name }}」{% if batch.sheet_name %}／工作表「{{ batch.sheet_name }}」{% endif %}。
+  {% if default_source == 'last_batch' %}預設值取自上一批成功匯入的對照。
+  {% elif default_source == 'this_batch' %}顯示的是這批上次送出的對照。
+  {% else %}預設值取自對照設定頁。{% endif %}
+</p>
+<p class="hint">
+  確認每個內部欄位要從哪一欄讀。轉換方式跟著內部欄位走，在這裡不能改——
+  要改型別請到 <a href="/mappings/{{ profile.code }}">對照設定</a>。
+</p>
+
+{% if unmapped %}
+<p class="hint warn">
+  這些內部欄位目前沒有對到來源，繼續的話會是空值：{{ unmapped | join('、') }}
+</p>
+{% endif %}
+
+<form method="post" action="/imports/{{ batch.id }}/mapping">
+  <table>
+    <thead><tr><th>內部欄位</th><th>顯示名稱</th><th>來源欄位</th><th>轉換</th></tr></thead>
+    <tbody>
+    {% for m in mappings %}
+    <tr>
+      <td><code>{{ m.target_field }}</code>
+        {% if m.target_field in identity_fields %}<span class="tag">身分</span>{% endif %}</td>
+      <td>{{ m.display_name or '—' }}</td>
+      <td>
+        <select name="pair_{{ m.target_field }}">
+          <option value="">不匯入</option>
+          {% for col in columns %}
+          <option value="{{ col }}" {% if pairs.get(m.target_field) == col %}selected{% endif %}>{{ col }}</option>
+          {% endfor %}
+        </select>
+      </td>
+      <td><code>{{ m.transform }}</code></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <button type="submit">繼續預覽</button>
+</form>
+
+<form method="post" action="/imports/{{ batch.id }}/discard" class="danger-zone">
+  <button class="link danger">丟棄這批</button>
+</form>
+{% endblock %}

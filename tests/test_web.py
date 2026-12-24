@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 import pytest
 from sqlalchemy import select
 
@@ -100,13 +102,40 @@ def make_profile(client, code, fields, *, name="測試格式", record_kind="cont
         client.post(f"/mappings/{code}/fields", data=data, follow_redirects=False)
 
 
+SELECT_RE = re.compile(r'<select name="pair_([^"]+)">(.*?)</select>', re.S)
+SELECTED_RE = re.compile(r'<option value="([^"]*)" selected>')
+
+
+def confirm_default_mapping(client, location):
+    """照對照頁上已經選好的預設值送出。
+
+    刻意從畫面抓而不是直接算 —— 走 HTTP 的測試要驗的就是「預設值真的被
+    render 成 selected」，順手一起驗了。
+    """
+    page = client.get(location).text
+    data = {}
+    for target_field, body in SELECT_RE.findall(page):
+        chosen = SELECTED_RE.search(body)
+        data[f"pair_{target_field}"] = chosen.group(1) if chosen else ""
+    return client.post(location, data=data, follow_redirects=False)
+
+
 def upload_to(client, code, text, filename):
-    return client.post(
+    """上傳，並且在落到對照頁時照預設值通過那一關。
+
+    對照閘門是每次匯入必經的，但這個檔案裡多數測試要驗的是閘門之後的事；
+    要驗閘門本身的在 tests/test_import_routes.py。
+    """
+    response = client.post(
         "/imports",
         data={"profile_code": code},
         files={"file": (filename, text.encode("utf-8"), "text/csv")},
         follow_redirects=False,
     )
+    location = response.headers.get("location", "")
+    if location.endswith("/mapping"):
+        return confirm_default_mapping(client, location)
+    return response
 
 
 EDA_FIELDS = (("客戶信箱", "email", "email", True), ("金額", "amount", "money", True))
@@ -166,12 +195,25 @@ def test_upload_without_mappings_is_refused(client, user):
     assert "還沒有欄位對照設定" in client.get("/imports").text
 
 
-def test_file_missing_a_mapped_column_is_refused(client, user):
+def test_file_missing_a_mapped_column_lands_on_the_mapping_page(client, user, session):
+    """欄名對不上不再整批拒絕 —— 那是對照畫面要解決的事。
+
+    缺的那一欄在畫面上預設成「不匯入」，使用者可以當場指到別欄，或是確認
+    它這次真的沒有、讓它進來是空值。
+    """
     login(client)
     setup_profile(client)
-    upload(client, text="客戶信箱\nalice@example.com\n")
-    page = client.get("/imports").text
-    assert "檔案缺少對照設定需要的欄位" in page and "金額" in page
+    response = client.post(
+        "/imports",
+        data={"profile_code": "eda_daily"},
+        files={"file": ("eda.csv", "客戶信箱\nalice@example.com\n".encode("utf-8"), "text/csv")},
+        follow_redirects=False,
+    )
+
+    location = response.headers["location"]
+    assert location.endswith("/mapping")
+    page = client.get(location).text
+    assert "沒有對到來源" in page and "amount" in page
 
 
 def test_times_are_shown_in_local_timezone_not_utc(client, user, session, monkeypatch):
@@ -354,7 +396,12 @@ def test_period_mismatch_warning_reaches_the_preview_page(client, user, session,
                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
         follow_redirects=False,
     )
-    page = client.get(response.headers["location"])
+    # 警告在對照頁就看得到 —— 期間是上傳當下凍結的，不必等到預覽
+    location = response.headers["location"]
+    mapping_page = client.get(location)
+    assert "2026-12-05" in mapping_page.text and "2026-12-11" in mapping_page.text
+
+    page = client.get(confirm_default_mapping(client, location).headers["location"])
     assert "2026-12-05" in page.text and "2026-12-11" in page.text
     assert "表名" in page.text
     # 警告不擋匯入

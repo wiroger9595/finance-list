@@ -9,20 +9,24 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 
 from app.auth import DbSession, require_perm
-from app.contracts import RowStatus
+from app.contracts import IDENTITY_FIELDS, RowStatus
+from app.importing.parser import ParserError, parse_file
 from app.periods import parse_period_from_sheet_name
 from app.importing.service import (
     PREVIEW_DISPLAY_LIMIT,
+    apply_mapping,
+    begin_import,
     classify_for,
+    default_pairs,
+    discard_import,
     ImportRejected,
     commit_import,
-    discard_import,
-    preview_import,
 )
 from app.models import (
     AuditLog,
     ImportBatch,
     ImportError as ImportErrorRow,
+    ImportFile,
     RawRecord,
     SourceProfile,
     User,
@@ -68,7 +72,7 @@ async def upload(
         return RedirectResponse("/imports", status_code=303)
 
     try:
-        result = preview_import(
+        staged = begin_import(
             session,
             data=data,
             filename=file.filename or "未命名檔案",
@@ -79,6 +83,95 @@ async def upload(
     except ImportRejected as exc:
         flash(request, str(exc), "error")
         return RedirectResponse("/imports", status_code=303)
+
+    if staged.period_mismatch is not None:
+        start, end = staged.period_mismatch
+        flash(
+            request,
+            f"工作表名稱寫的期間是 {start}～{end}，與上傳當下推算的這一期不同。"
+            "確認一下是不是拿到上一期的檔。",
+            "error",
+        )
+    return RedirectResponse(f"/imports/{staged.batch.id}/mapping", status_code=303)
+
+
+@router.get("/{batch_id}/mapping")
+async def mapping_form(
+    request: Request,
+    session: DbSession,
+    user: Annotated[User, Depends(require_perm("import.upload"))],
+    batch_id: int,
+):
+    """欄位對照：每次匯入都要經過，即使欄名全部對得上。
+
+    停留是故意的 —— Eda 隨時可能改欄位，而匯進來的是要發錢的資料。
+    """
+    batch = session.get(ImportBatch, batch_id)
+    if batch is None:
+        flash(request, f"找不到批次 #{batch_id}。", "error")
+        return RedirectResponse("/imports", status_code=303)
+    if batch.status == "committed":
+        flash(request, f"批次 #{batch_id} 已匯入，不能重做對照。", "error")
+        return RedirectResponse(f"/imports/{batch_id}", status_code=303)
+
+    profile = session.get(SourceProfile, batch.profile_code)
+    stored = session.get(ImportFile, batch.file_sha256)
+    if profile is None or stored is None:
+        flash(request, "這個批次的來源格式或原始檔已經不在系統裡，請重新上傳。", "error")
+        return RedirectResponse("/imports", status_code=303)
+
+    try:
+        parsed = parse_file(stored.content, profile.file_kind, profile.sheet_name,
+                            profile.header_row, profile.sheet_index)
+    except ParserError as exc:
+        flash(request, str(exc), "error")
+        return RedirectResponse("/imports", status_code=303)
+
+    # 重做對照時用這批自己的快照當預設，不是又回去抓上一批的
+    if batch.mapping_snapshot:
+        pairs = {r["target_field"]: r.get("source_column") for r in batch.mapping_snapshot}
+        default_source = "this_batch"
+    else:
+        pairs, default_source = default_pairs(session, profile, parsed.columns)
+
+    return render(
+        request,
+        "imports/mapping.html",
+        {
+            "batch": batch,
+            "profile": profile,
+            "columns": parsed.columns,
+            "mappings": profile.mappings,
+            "pairs": pairs,
+            "default_source": default_source,
+            "identity_fields": IDENTITY_FIELDS,
+            "unmapped": [m.target_field for m in profile.mappings
+                         if not pairs.get(m.target_field)],
+            "user": user,
+        },
+    )
+
+
+@router.post("/{batch_id}/mapping")
+async def confirm_mapping(
+    request: Request,
+    session: DbSession,
+    user: Annotated[User, Depends(require_perm("import.upload"))],
+    batch_id: int,
+):
+    """表單欄名是 pair_<內部欄位>，空字串 = 這欄不匯入。"""
+    form = await request.form()
+    pairs = {
+        key[len("pair_"):]: (value.strip() or None)
+        for key, value in form.items()
+        if key.startswith("pair_") and isinstance(value, str)
+    }
+
+    try:
+        result = apply_mapping(session, batch_id, pairs=pairs, actor=user.username)
+    except ImportRejected as exc:
+        flash(request, str(exc), "error")
+        return RedirectResponse(f"/imports/{batch_id}/mapping", status_code=303)
 
     if result.blank_rows_skipped:
         flash(request, f"已跳過 {result.blank_rows_skipped} 列空白列。", "info")
@@ -91,7 +184,7 @@ async def upload(
             "標題列可能設錯——請到對照設定確認這個來源格式的「標題列號」。",
             "error",
         )
-    return RedirectResponse(f"/imports/{result.batch.id}", status_code=303)
+    return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
 @router.get("/{batch_id}")

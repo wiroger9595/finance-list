@@ -17,7 +17,7 @@
     <label>檔案<input type="file" name="file" accept=".csv,.xlsx,.xlsm" required></label>
     <button type="submit">上傳並預覽</button>
   </form>
-  <p class="hint">上傳後會先解析成預覽，確認無誤再按「確認匯入」才會收進正式資料。</p>
+  <p class="hint">上傳後會先確認欄位對照，再解析成預覽；按「確認匯入」才會收進正式資料。</p>
   {% else %}
   <p class="hint">還沒有任何來源格式，請先到 <a href="/mappings">對照設定</a> 新增一個。</p>
   {% endif %}
@@ -33,10 +33,10 @@
   {% for b in batches %}
   <tr>
     <td class="ellipsis" title="{{ b.filename }}">
-      <a href="/imports/{{ b.id }}">{{ b.filename }}</a>
+      <a href="/imports/{{ b.id }}{% if b.status == 'awaiting_mapping' %}/mapping{% endif %}">{{ b.filename }}</a>
     </td>
     <td>{{ b.profile_code }}</td>
-    <td><span class="tag {{ b.status }}">{{ {'parsed':'待確認','committed':'已匯入'}.get(b.status, b.status) }}</span></td>
+    <td><span class="tag {{ b.status }}">{{ {'awaiting_mapping':'待對照','parsed':'待確認','committed':'已匯入'}.get(b.status, b.status) }}</span></td>
     <td class="num">{{ b.ok_rows }}</td>
     <td class="num {% if b.error_rows %}bad{% endif %}">{{ b.error_rows }}</td>
     <td>{{ b.uploaded_at | dt }}</td>

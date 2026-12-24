@@ -94,10 +94,11 @@ def test_every_route_declares_a_permission():
 
 
 def test_the_guarded_route_count_matches_the_spec():
-    # spec §1 的 19 個既有端點，加上帳號管理自己的 5 個。多了少了都該有人
+    # spec §1 的 19 個既有端點，加上帳號管理自己的 5 個，再加上匯入的欄位
+    # 對照閘門兩個（GET/POST /imports/{batch_id}/mapping）。多了少了都該有人
     # 看一眼，不是默默通過
     routes = _guarded_routes()
-    assert len(routes) == 26
+    assert len(routes) == 28
     assert len([r for r in routes if r[1].startswith("/users")]) == 6
 
 
