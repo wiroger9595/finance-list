@@ -33,6 +33,11 @@ class RowDecision:
     differences: dict[str, tuple[Any, Any]] = field(default_factory=dict)
 
 
+# 合約身分欄位。這兩欄沒對到來源的話，整批每一列都會是 UNIDENTIFIABLE ——
+# 匯入進得去但一列都寫不進正式資料，所以對照階段就要硬擋。
+IDENTITY_FIELDS = ("buy_account", "trade_date")
+
+
 def contract_key(normalized: dict[str, Any]) -> tuple[str, str] | None:
     """合約身分：買入帳號 + 進場日期。缺任一個就無法識別。
 

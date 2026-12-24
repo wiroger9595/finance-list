@@ -67,3 +67,95 @@ def test_all_errors_in_a_row_are_collected_at_once():
 def test_missing_columns_are_detected_before_row_processing():
     rules = [MappingRule("金額", "amount"), MappingRule("客戶信箱", "email")]
     assert missing_columns(rules, ["金額", "備註"]) == ["客戶信箱"]
+
+
+def _mapping(target, source, transform="text", required=False, display=None):
+    """模仿 FieldMapping 的最小物件 —— 這幾個函式只讀屬性，不需要碰 DB。"""
+    from types import SimpleNamespace
+    return SimpleNamespace(target_field=target, source_column=source,
+                           transform=transform, required=required,
+                           display_name=display)
+
+
+MAPPINGS = [
+    _mapping("trade_date", "日 期", "date"),
+    _mapping("buy_account", "買 入 帳 號", "account_no", display="買入帳號"),
+    _mapping("sell_account", "賣 出 帳 號", "account_no"),
+]
+
+
+def test_snapshot_takes_transform_from_the_internal_field_not_the_column():
+    """重新配對來源欄位時型別不能跟著跑掉 —— transform 掛在內部欄位上。"""
+    from app.importing.mapper import build_snapshot
+
+    snapshot = build_snapshot(MAPPINGS, {"buy_account": "帳 號A"})
+
+    row = next(r for r in snapshot if r["target_field"] == "buy_account")
+    assert row["source_column"] == "帳 號A"
+    assert row["transform"] == "account_no"
+    assert row["display_name"] == "買入帳號"
+
+
+def test_snapshot_keeps_unmapped_fields_with_a_null_source():
+    """「當時決定不對」跟「當時沒有這個欄位」是兩件事，快照要分得出來。"""
+    from app.importing.mapper import build_snapshot
+
+    snapshot = build_snapshot(MAPPINGS, {"buy_account": "帳 號A", "sell_account": None})
+
+    row = next(r for r in snapshot if r["target_field"] == "sell_account")
+    assert row["source_column"] is None
+    assert len(snapshot) == 3
+
+
+def test_rules_from_snapshot_skips_unmapped_fields():
+    """沒對到來源的欄位不產生 rule，map_row 就不會去檔案裡找一個不存在的欄。"""
+    from app.importing.mapper import build_snapshot, rules_from_snapshot
+
+    snapshot = build_snapshot(MAPPINGS, {"trade_date": "日 期", "buy_account": None,
+                                         "sell_account": None})
+    rules = rules_from_snapshot(snapshot)
+
+    assert [r.target_field for r in rules] == ["trade_date"]
+    assert rules[0].source_column == "日 期"
+
+
+def test_identity_fields_must_be_mapped():
+    from app.importing.mapper import validate_pairs
+
+    problems = validate_pairs(MAPPINGS, {"buy_account": None, "trade_date": "日 期"},
+                              ["日 期", "帳 號A"])
+
+    assert len(problems) == 1
+    assert "buy_account" in problems[0]
+
+
+def test_two_fields_cannot_share_one_source_column():
+    """放行的話兩欄會灌進一樣的值，而且不會有任何錯誤列。"""
+    from app.importing.mapper import validate_pairs
+
+    problems = validate_pairs(
+        MAPPINGS,
+        {"trade_date": "日 期", "buy_account": "帳 號A", "sell_account": "帳 號A"},
+        ["日 期", "帳 號A"],
+    )
+
+    assert any("帳 號A" in p for p in problems)
+
+
+def test_source_column_must_exist_in_the_file():
+    from app.importing.mapper import validate_pairs
+
+    problems = validate_pairs(MAPPINGS, {"trade_date": "日 期", "buy_account": "不存在的欄"},
+                              ["日 期", "帳 號A"])
+
+    assert any("不存在的欄" in p for p in problems)
+
+
+def test_valid_pairs_have_no_problems():
+    from app.importing.mapper import validate_pairs
+
+    assert validate_pairs(
+        MAPPINGS,
+        {"trade_date": "日 期", "buy_account": "帳 號A", "sell_account": None},
+        ["日 期", "帳 號A"],
+    ) == []

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -59,6 +60,79 @@ def missing_columns(rules: list[MappingRule], columns: list[str]) -> list[str]:
     """
     present = set(columns)
     return [r.source_column for r in rules if r.source_column not in present]
+
+
+def build_snapshot(mappings: Sequence[Any], pairs: dict[str, str | None]) -> list[dict[str, Any]]:
+    """把「內部欄位 → 來源欄名」的決定，連同 profile 的型別設定凍成一份快照。
+
+    transform / required / display_name 一律從 mappings 取，不從 pairs 取 ——
+    對照畫面只改配對，型別是跟著內部欄位走的，這裡是那條規則的落點。
+    """
+    return [
+        {
+            "target_field": m.target_field,
+            "source_column": pairs.get(m.target_field),
+            "transform": m.transform,
+            "required": bool(m.required),
+            "display_name": m.display_name,
+        }
+        for m in mappings
+    ]
+
+
+def rules_from_snapshot(snapshot: Sequence[dict[str, Any]]) -> list[MappingRule]:
+    """快照轉成 map_row 吃的 rule。沒對到來源的欄位不產生 rule。"""
+    return [
+        MappingRule(
+            source_column=row["source_column"],
+            target_field=row["target_field"],
+            transform=row.get("transform") or "text",
+            required=bool(row.get("required")),
+        )
+        for row in snapshot
+        if row.get("source_column")
+    ]
+
+
+def validate_pairs(
+    mappings: Sequence[Any], pairs: dict[str, str | None], columns: Sequence[str]
+) -> list[str]:
+    """對照送出時的檢查，回傳給人看的問題清單（空的 = 可以繼續）。
+
+    回清單而不是丟例外：一次把問題講完，使用者才能一輪改完。
+    """
+    from app.contracts import IDENTITY_FIELDS
+
+    problems: list[str] = []
+    known = {m.target_field for m in mappings}
+    present = set(columns)
+
+    for field_name in IDENTITY_FIELDS:
+        if field_name in known and not pairs.get(field_name):
+            problems.append(
+                f"「{field_name}」是合約身分欄位，沒有對到來源欄位的話這批每一列都無法識別，"
+                "請指定它要從哪一欄讀。"
+            )
+
+    used: dict[str, str] = {}
+    for target, source in pairs.items():
+        if not source:
+            continue
+        if source not in present:
+            problems.append(
+                f"來源欄位「{source}」不在這個檔案裡。檔案實際欄位："
+                + "、".join(columns)
+            )
+            continue
+        if source in used:
+            problems.append(
+                f"來源欄位「{source}」同時對到「{used[source]}」與「{target}」，"
+                "兩欄會讀到一樣的值，請改掉其中一個。"
+            )
+        else:
+            used[source] = target
+
+    return problems
 
 
 def _as_date(text: str, fmt: str | None, column: str, with_time: bool) -> str:
