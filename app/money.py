@@ -23,13 +23,8 @@ class MoneyError(ValueError):
     """金額無法解析，或精度超出 micro-USD 能表示的範圍。"""
 
 
-def to_micros(value: object) -> int:
-    """把原始資料裡的金額轉成整數 micros。
-
-    超過 6 位小數時直接報錯而不是四捨五入 —— 悄悄捨去精度在對帳時會變成
-    查不出來的幾分錢差額。真的需要進位的地方（例如 cent 帳戶換算）由呼叫端
-    明確呼叫 quantize_micros。
-    """
+def _to_decimal(value: object) -> Decimal:
+    """把原始資料裡的金額洗成 Decimal。不做精度判斷，那是呼叫端的決定。"""
     if value is None or (isinstance(value, str) and not value.strip()):
         raise MoneyError("金額為空")
 
@@ -52,11 +47,31 @@ def to_micros(value: object) -> int:
 
     if not dec.is_finite():
         raise MoneyError(f"金額不是有限數值：{value!r}")
+    return dec
 
-    scaled = dec * _SCALE
+
+def to_micros(value: object) -> int:
+    """把原始資料裡的金額轉成整數 micros。
+
+    超過 6 位小數時直接報錯而不是四捨五入 —— 悄悄捨去精度在對帳時會變成
+    查不出來的幾分錢差額。真的需要進位的地方（例如 cent 帳戶換算）由呼叫端
+    明確呼叫 quantize_micros 或 to_micros_rounded。
+    """
+    scaled = _to_decimal(value) * _SCALE
     if scaled != scaled.to_integral_value():
         raise MoneyError(f"金額精度超過 6 位小數：{value!r}")
     return int(scaled)
+
+
+def to_micros_rounded(value: object) -> int:
+    """同樣的清洗，但超過 6 位小數時四捨五入而不報錯。
+
+    給匯入用。Excel 的數值儲存格經 openpyxl 出來是 float，86913 會變成
+    86912.99999999999 —— 那不是真的精度，是 float 的表示誤差，可是到了這裡
+    只剩一個 11 位小數的字串，分辨不出來。匯入是唯一會吃到這種雜訊的入口，
+    所以放寬只放在這條路上，其他呼叫端的 to_micros 維持嚴格。
+    """
+    return quantize_micros(_to_decimal(value))
 
 
 def quantize_micros(value: Decimal, rounding: str = "ROUND_HALF_UP") -> int:

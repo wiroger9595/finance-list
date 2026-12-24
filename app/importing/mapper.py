@@ -17,7 +17,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from app.money import MoneyError, to_micros
+from app.money import MoneyError, to_micros_rounded
 
 ISO_DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -169,7 +169,7 @@ def apply_transform(value: str | None, transform: str, column: str) -> Any:
         return text.replace(" ", "")
     if kind == "money":
         try:
-            return to_micros(text)
+            return to_micros_rounded(text)
         except MoneyError as exc:
             raise MappingError(column, str(exc)) from exc
     if kind == "decimal":

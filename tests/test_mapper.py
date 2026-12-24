@@ -159,3 +159,8 @@ def test_valid_pairs_have_no_problems():
         {"trade_date": "日 期", "buy_account": "帳 號A", "sell_account": None},
         ["日 期", "帳 號A"],
     ) == []
+
+
+def test_money_rounds_float_noise_from_excel():
+    # openpyxl 把 86913 吐成 86912.99999999999，表尾的浮點尾數不該讓整列掉掉
+    assert apply_transform("86912.99999999999", "money", "紅利") == 86_913_000_000

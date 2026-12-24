@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
-import pytest
-from sqlalchemy import select
+from datetime import datetime
 
+import pytest
+from sqlalchemy import func, select
+
+from app.importing.service import sha256_of
 from app.models import FieldMapping, ImportBatch, SourceProfile
 from tests.conftest import PASSWORD
 
@@ -185,3 +188,34 @@ def test_the_mapping_page_needs_the_upload_permission(client, make_user, profile
     assert client.get("/imports/999/mapping", follow_redirects=False).status_code == 403
     assert client.post("/imports/999/mapping", data={},
                        follow_redirects=False).status_code == 403
+
+
+def test_reuploading_an_already_imported_file_is_ignored_not_an_error(
+    logged_in, profile, session
+):
+    """重傳同一份檔不是操作錯誤。
+
+    防線不動（不建新批次），但紅字會讓人以為自己做錯了什麼 —— 每週拿到的
+    檔案本來就可能跟上週同一份，那是「不用做」而不是「出事了」。
+    """
+    body = CSV.encode("utf-8")
+    session.add(
+        ImportBatch(
+            filename="eda.csv",
+            file_sha256=sha256_of(body),
+            file_size=len(body),
+            profile_code="eda_daily",
+            status="committed",
+            uploaded_by="eda",
+            committed_by="robert",
+            committed_at=datetime(2026, 12, 24, 7, 57),
+        )
+    )
+    session.commit()
+
+    assert _upload(logged_in).headers["location"] == "/imports"
+    page = logged_in.get("/imports").text
+    assert "已略過" in page
+    assert 'class="flash error"' not in page
+    # 防線還在：沒有因為放寬訊息就多建一個批次
+    assert session.scalar(select(func.count(ImportBatch.id))) == 1

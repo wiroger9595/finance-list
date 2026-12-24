@@ -19,6 +19,7 @@ from app.importing.service import (
     classify_for,
     default_pairs,
     discard_import,
+    DuplicateImport,
     ImportRejected,
     commit_import,
 )
@@ -31,7 +32,7 @@ from app.models import (
     SourceProfile,
     User,
 )
-from app.web import flash, render
+from app.web import flash, fmt_dt, render
 
 router = APIRouter(prefix="/imports")
 
@@ -80,6 +81,16 @@ async def upload(
             actor=user.username,
             content_type=file.content_type,
         )
+    except DuplicateImport as exc:
+        # 重傳同一份檔是「不用做」而不是「做錯了」。防線不動（不建批次），
+        # 只是別用紅字 —— 每週拿到的檔本來就可能跟上週是同一份
+        prior = exc.existing
+        flash(
+            request,
+            f"這個檔已經用「{prior.profile_code}」匯入過了"
+            f"（批次 #{prior.id}，{fmt_dt(prior.committed_at, '%m-%d %H:%M')}），已略過。",
+        )
+        return RedirectResponse("/imports", status_code=303)
     except ImportRejected as exc:
         flash(request, str(exc), "error")
         return RedirectResponse("/imports", status_code=303)

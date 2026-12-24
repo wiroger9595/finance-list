@@ -15,7 +15,7 @@ from app.money import format_usd
 templates = Jinja2Templates(directory=str(BASE_DIR / "app" / "templates"))
 
 
-def _fmt_dt(value: datetime | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
+def fmt_dt(value: datetime | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
     """DB 存的是 naive UTC，畫面一律顯示成設定的當地時區。"""
     if value is None:
         return "—"
@@ -24,7 +24,7 @@ def _fmt_dt(value: datetime | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
     return value.astimezone(ZoneInfo(get_settings().display_timezone)).strftime(fmt)
 
 
-templates.env.filters["dt"] = _fmt_dt
+templates.env.filters["dt"] = fmt_dt
 templates.env.filters["usd"] = format_usd
 
 
