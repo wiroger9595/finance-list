@@ -26,7 +26,9 @@ from app.importing.service import (
     DuplicateImport,
     commit_import,
     discard_import,
-    preview_import,
+    apply_mapping,
+    begin_import,
+    default_pairs,
 )
 from app.models import FieldMapping, ImportBatch, ImportFile, RawRecord, SourceProfile
 
@@ -101,10 +103,12 @@ def profile(turso_session):
 
 
 def do_preview(session, profile, text_data=CSV_OK, filename="it.csv"):
-    return preview_import(
+    staged = begin_import(
         session, data=text_data.encode("utf-8"), filename=filename,
         profile_code=profile.code, actor="integration-test", content_type="text/csv",
     )
+    pairs, _ = default_pairs(session, staged.batch.profile, staged.columns)
+    return apply_mapping(session, staged.batch.id, pairs=pairs, actor="integration-test")
 
 
 def test_import_works_end_to_end_on_turso(turso_session, profile):

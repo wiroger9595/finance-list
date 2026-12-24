@@ -9,9 +9,11 @@ from app.contracts import RowStatus
 from app.importing.service import (
     DuplicateImport,
     ImportRejected,
+    apply_mapping,
+    begin_import,
     commit_import,
+    default_pairs,
     discard_import,
-    preview_import,
 )
 from app.models import (
     AuditLog,
@@ -60,10 +62,17 @@ def profile(session) -> SourceProfile:
 
 
 def do_preview(session, text, filename="eda.csv", profile_code="eda_daily"):
-    return preview_import(
+    """上傳 + 用預設配對確認對照。
+
+    多數測試要驗的是對照之後的事，不是對照本身 —— 對照本身的測試在
+    test_rows_are_read_only_after_the_mapping_is_confirmed 那一組。
+    """
+    staged = begin_import(
         session, data=text.encode("utf-8"), filename=filename,
         profile_code=profile_code, actor=UPLOADER,
     )
+    pairs, _ = default_pairs(session, staged.batch.profile, staged.columns)
+    return apply_mapping(session, staged.batch.id, pairs=pairs, actor=UPLOADER)
 
 
 def test_preview_does_not_commit_anything(session, profile):
@@ -167,12 +176,25 @@ def test_every_record_traces_back_to_its_source_row(session, profile):
     assert records[0].raw["金額"] == "100.00"
 
 
-def test_missing_columns_reject_the_whole_file_with_a_useful_message(session, profile):
-    with pytest.raises(ImportRejected) as exc:
-        do_preview(session, "客戶信箱,帳號\nalice@example.com,1\n")
-    message = str(exc.value)
-    assert "金額" in message and "日期" in message
-    assert "檔案實際欄位" in message
+def test_missing_columns_no_longer_reject_the_file_they_default_to_unmapped(
+    session, profile
+):
+    """欄名對不上不再整批拒絕 —— 那變成對照畫面要解決的事。
+
+    缺的那幾欄預設成「不匯入」，使用者可以當場指到別欄；真的沒有就讓它
+    進來是空值。身分欄位缺了還是會擋，那在
+    test_identity_field_left_unmapped_is_rejected。
+    """
+    staged = begin_import(
+        session, data="客戶信箱,帳號\nalice@example.com,1\n".encode("utf-8"),
+        filename="eda.csv", profile_code="eda_daily", actor=UPLOADER,
+    )
+
+    pairs, _ = default_pairs(session, staged.batch.profile, staged.columns)
+
+    assert pairs["amount_usd"] is None
+    assert pairs["trade_date"] is None
+    assert pairs["email"] == "客戶信箱"
 
 
 def test_profile_without_mappings_cannot_be_used(session):
@@ -211,7 +233,7 @@ def test_discarded_file_can_be_uploaded_again(session, profile):
 def test_source_file_is_stored_in_the_database(session, profile):
     from app.models import ImportFile
 
-    batch = preview_import(
+    batch = begin_import(
         session, data=CSV_OK.encode("utf-8"), filename="eda.csv",
         profile_code="eda_daily", actor="robert", content_type="text/csv",
     ).batch
@@ -346,31 +368,31 @@ def _xlsx_with_sheet(sheet_name: str) -> bytes:
     return buf.getvalue()
 
 
-def _preview_xlsx(session, profile, sheet_name, monkeypatch, filename="w.xlsx"):
+def _stage_xlsx(session, profile, sheet_name, monkeypatch, filename="w.xlsx"):
     profile.record_kind = "bonus_period"
     profile.file_kind = "xlsx"
     profile.sheet_index = -1
     session.commit()
     monkeypatch.setattr("app.importing.service.utcnow",
                         lambda: datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc))
-    return preview_import(session, data=_xlsx_with_sheet(sheet_name), filename=filename,
-                          profile_code=profile.code, actor="robert")
+    return begin_import(session, data=_xlsx_with_sheet(sheet_name), filename=filename,
+                        profile_code=profile.code, actor="robert")
 
 
 def test_sheet_name_matching_the_period_does_not_warn(session, profile, monkeypatch):
-    result = _preview_xlsx(session, profile, "20261212-20261218", monkeypatch)
+    result = _stage_xlsx(session, profile, "20261212-20261218", monkeypatch)
     assert result.period_mismatch is None
 
 
 def test_sheet_name_from_another_week_is_reported(session, profile, monkeypatch):
     # Eda 複製上週的檔忘記改表名，或是下週才補匯上週的檔
-    result = _preview_xlsx(session, profile, "20261205-20261211", monkeypatch)
+    result = _stage_xlsx(session, profile, "20261205-20261211", monkeypatch)
     assert result.period_mismatch == (date(2026, 12, 5), date(2026, 12, 11))
     assert result.batch.period_start == date(2026, 12, 12)  # 仍以推算為準
 
 
 def test_unparseable_sheet_name_is_not_a_mismatch(session, profile, monkeypatch):
-    result = _preview_xlsx(session, profile, "總表", monkeypatch)
+    result = _stage_xlsx(session, profile, "總表", monkeypatch)
     assert result.period_mismatch is None
 
 

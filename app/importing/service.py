@@ -81,8 +81,6 @@ class PreviewResult:
     # > 0 代表有非空儲存格因超出標題欄數被捨棄，幾乎都是 header_row 設錯
     cells_dropped: int = 0
     decisions: list[RowDecision] = field(default_factory=list)
-    # 表名解析得出來、但與推算的期間不一致時放這裡（警告用，不擋）
-    period_mismatch: tuple[date, date] | None = None
 
 
 def sha256_of(data: bytes) -> str:
@@ -193,118 +191,6 @@ def begin_import(
 
     return StagedUpload(
         batch=batch, columns=list(parsed.columns), period_mismatch=period_mismatch
-    )
-
-
-def preview_import(
-    session: Session,
-    *,
-    data: bytes,
-    filename: str,
-    profile_code: str,
-    actor: str,
-    content_type: str | None = None,
-) -> PreviewResult:
-    """解析上傳的檔案，建立 parsed 批次。不會寫進正式資料。"""
-    profile = session.get(SourceProfile, profile_code)
-    if profile is None:
-        raise ImportRejected(f"找不到來源格式「{profile_code}」。")
-    rules = _rules_for(profile)
-
-    file_sha256 = sha256_of(data)
-    if existing := find_committed_duplicate(session, file_sha256, profile_code):
-        raise DuplicateImport(existing)
-
-    try:
-        parsed = parse_file(
-            data,
-            profile.file_kind,
-            profile.sheet_name,
-            profile.header_row,
-            profile.sheet_index,
-        )
-    except ParserError as exc:
-        raise ImportRejected(str(exc)) from exc
-
-    if missing := missing_columns(rules, parsed.columns):
-        raise ImportRejected(
-            "檔案缺少對照設定需要的欄位："
-            + "、".join(missing)
-            + "。檔案實際欄位："
-            + "、".join(parsed.columns)
-            + "。若 Eda 改了格式，請到對照設定頁調整。"
-        )
-
-    period: tuple[date, date] | None = None
-    period_mismatch: tuple[date, date] | None = None
-    if profile.record_kind == "bonus_period":
-        period = week_period(utcnow())
-        # 表名只拿來比對示警：它是人取的、會忘記改，讀不出來不是錯誤
-        from_name = parse_period_from_sheet_name(parsed.sheet_name or "")
-        if from_name is not None and from_name != period:
-            period_mismatch = from_name
-
-    batch = ImportBatch(
-        filename=filename,
-        file_sha256=file_sha256,
-        file_size=len(data),
-        profile_code=profile_code,
-        status="parsed",
-        uploaded_by=actor,
-        total_rows=len(parsed.rows),
-        period_start=period[0] if period else None,
-        period_end=period[1] if period else None,
-        sheet_name=parsed.sheet_name,
-    )
-    session.add(batch)
-    session.flush()  # 取得 batch.id
-
-    # 原始檔跟著 DB 走，換機器也回溯得到來源。同一份內容只存一次 ——
-    # 一個檔案的兩張工作表是兩個批次，但內容是同一份。
-    if session.get(ImportFile, file_sha256) is None:
-        session.add(
-            ImportFile(sha256=file_sha256, content=data, content_type=content_type)
-        )
-
-    records: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
-    for row in parsed.rows:
-        mapped = map_row(row.row_number, row.values, rules)
-        if mapped.ok:
-            records.append(
-                {
-                    "batch_id": batch.id,
-                    "source_row_number": row.row_number,
-                    "normalized": mapped.normalized,
-                    "raw": row.values,
-                }
-            )
-        else:
-            errors.extend(
-                {
-                    "batch_id": batch.id,
-                    "row_number": row.row_number,
-                    "column_name": err.column,
-                    "reason": err.reason,
-                    "raw_text": str(row.values.get(err.column)),
-                }
-                for err in mapped.errors
-            )
-
-    bulk_insert(session, RawRecord, records)
-    bulk_insert(session, ImportErrorRow, errors)
-
-    batch.ok_rows = len(records)
-    batch.error_rows = len(parsed.rows) - len(records)
-    session.commit()
-
-    decisions = classify_for(session, profile, records, period[0] if period else None)
-    return PreviewResult(
-        batch=batch,
-        blank_rows_skipped=parsed.blank_rows_skipped,
-        cells_dropped=parsed.cells_dropped,
-        decisions=decisions,
-        period_mismatch=period_mismatch,
     )
 
 
