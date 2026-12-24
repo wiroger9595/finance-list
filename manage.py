@@ -61,6 +61,7 @@ def cmd_create_user(args: argparse.Namespace) -> int:
                 username=args.username,
                 password_hash=hash_password(password),
                 display_name=args.display_name or args.username,
+                email=args.email or None,
                 role=args.role,
             )
         )
@@ -105,8 +106,8 @@ def cmd_list_users(_: argparse.Namespace) -> int:
     for u in users:
         role = ROLE_NAMES.get(u.role, u.role)
         print(
-            f"{u.username:20} {u.display_name:20} {role:8} "
-            f"{'啟用' if u.is_active else '停用'}"
+            f"{u.username:20} {u.display_name:20} {u.email or '(未填 email)':28} "
+            f"{role:8} {'啟用' if u.is_active else '停用'}"
             f"{' · 待改密碼' if u.must_change_password else ''}"
         )
     return 0
@@ -121,6 +122,8 @@ def main() -> int:
     p = sub.add_parser("create-user", help="新增登入帳號")
     p.add_argument("username")
     p.add_argument("--display-name", default="")
+    # 沒填也能建，但這個帳號就收不到重設密碼的連結 —— 補得越早越好
+    p.add_argument("--email", default="")
     # 預設 admin：這個指令只在本機用，用途就是開出第一個管得動系統的帳號。
     # 之後的人請用網頁上的帳號管理開，Render 免費方案沒有 Shell
     p.add_argument("--role", default=ADMIN, choices=sorted(ROLE_PERMS))

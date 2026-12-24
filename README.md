@@ -35,7 +35,8 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"   # 填進 FL_SECRE
 另開一個終端機建第一個帳號（網頁沒有註冊功能，第一個帳號一定要從這裡開）：
 
 ```bash
-.venv/bin/python manage.py create-user robert --display-name Robert
+.venv/bin/python manage.py create-user robert --display-name Robert \
+  --email robert.chen@bksmarkets.com
 ```
 
 `--role` 預設是 `admin`，之後的人請用網頁上的「帳號管理」開。**第二個帳號不是
@@ -50,9 +51,9 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"   # 填進 FL_SECRE
 
 | 角色 | 能做什麼 |
 |---|---|
-| 系統管理 `admin` | 全部，含帳號管理 |
+| 系統管理 `admin` | 全部，含帳號管理與作廢匯出 |
 | 財務操作 `operator` | 上傳、丟棄批次、改對照設定、產出匯出檔 |
-| 審核主管 `reviewer` | 確認匯入、標記已上傳 CRM、產出匯出檔 |
+| 審核主管 `reviewer` | 確認匯入、標記已上傳 CRM、作廢匯出、產出匯出檔 |
 | 唯讀 `viewer` | 只能看：總表、週表、匯入紀錄、匯出紀錄與匯出預覽 |
 
 兩條規則值得單獨記住：
@@ -62,24 +63,40 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"   # 填進 FL_SECRE
 - **唯讀不能產出匯出檔**。產檔會寫 `export_record`、在來源列蓋 `export_code`，
   蓋過的列之後會被「排除已匯出」篩掉 —— 那會影響別人下次撈到什麼，不是唯讀。
 
+作廢匯出（`export.void`）也是 admin + 審核主管。**已確認上傳 CRM 的批次不能
+作廢** —— CRM 的批次上傳沒有任何防重機制，那邊已經真的入帳了，作廢重出就是
+第二次入帳而我們擋不住。要更正只能產生方向相反的沖銷列，走新的批次上傳。
+`generated` 的可以作廢，它帶走的列會回到「尚未匯出」可以重出，作廢原因必填。
+
 權限不足會看到 403 頁，而且在 `audit_log` 留一筆 `perm.denied`。
 `tests/test_rbac_routes.py` 會掃過所有路由，新增端點忘了掛權限時測試會點名它。
 
-### 忘記密碼
+### 設定與忘記密碼
 
-沒有自助重設 —— 專案不存 email，也沒有 SMTP，寄不出重設連結。三種情況：
+**沒有人知道別人的密碼，包含系統管理員。** 建立帳號時不設初始密碼，系統寄一條
+連結給本人，由他自己設定；忘記密碼時管理員按「寄設定密碼連結」，流程一樣。
+
+連結怎麼運作：用 `FL_SECRET_KEY` 簽出來，帶著簽發當下的密碼指紋，預設 24 小時
+有效。**只能用一次** —— 設完新密碼指紋就變了，同一條連結立刻失效。沒有 token
+資料表，所以也沒有過期資料要清。
 
 | 誰忘記 | 怎麼辦 |
 |---|---|
-| 一般使用者 | 找系統管理員，在「帳號管理」頁按「重設密碼」 |
-| 其中一個管理員 | 同上，由另一個管理員重設 |
+| 一般使用者 | 找系統管理員，在「帳號管理」頁按「寄設定密碼連結」 |
+| 其中一個管理員 | 同上，由另一個管理員寄 |
 | **最後一個管理員** | 只能在本機跑 `.venv/bin/python manage.py reset-password <帳號>` |
 
 最後那條是唯一的自救路徑，因為 Render 免費方案沒有 Shell。能跑的前提是人在
-一台 clone 過這個 repo、且 `.env` 有 `DB_URL` / `DB_TOKEN` 的機器前面 ——
-本機與線上連的是同一個 Turso，本機改完線上立刻生效。
+一台 clone 過這個 repo、且 `.env` 有 `DB_URL` / `DB_TOKEN` 的機器前面。
 
-被重設的帳號下次登入會被強制改密碼，所以管理員不會留著知道別人的密碼。
+要收回一條已經寄出去的連結，就停用那個帳號 —— 簽出去的 token 在有效期內無法
+單獨作廢，這是不建 token 表換來的代價。
+
+**沒有 email 的帳號寄不出連結**，帳號管理頁會把它標成「未填 email」。`manage.py
+create-user` 的 `--email` 也要記得帶。
+
+寄信目前是 `FL_MAIL_BACKEND=log`，信只寫進 log 不真的寄出去 —— 本機開發時從
+log 把連結複製起來就能點。要真的寄信得先接上寄信服務（見 `app/mailer.py`）。
 
 ## 部署到 Render
 
@@ -194,6 +211,8 @@ app/
   auth.py / audit.py  登入與稽核軌跡
   permissions.py      角色與權限矩陣（唯一真相來源）
   users.py            帳號管理與兩道護欄
+  reset_tokens.py     設定密碼的一次性連結（簽章式，不進 DB）
+  mailer.py           寄信介面與信件文案（預設只寫 log）
   importing/
     parser.py         檔案 → 逐列文字值
     mapper.py         文字值 → 正規化欄位（吃 field_mapping 設定）

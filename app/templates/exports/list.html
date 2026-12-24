@@ -28,17 +28,35 @@
     <td>{{ r.created_at | dt }}</td>
     <td>{{ r.created_by }}</td>
     <td>
-      <span class="tag {{ 'committed' if r.status == 'confirmed' else 'parsed' }}">
+      <span class="tag {{ 'committed' if r.status == 'confirmed' else 'parsed' }}{{ ' null' if r.status == 'voided' }}">
         {{ status_labels.get(r.status, r.status) }}
       </span>
       {% if r.confirmed_by %}<div class="hint">{{ r.confirmed_by }} · {{ r.confirmed_at | dt }}</div>{% endif %}
+      {% if r.voided_by %}
+      <div class="hint">{{ r.voided_by }} · {{ r.voided_at | dt }}</div>
+      <div class="hint">{{ r.void_reason }}</div>
+      {% endif %}
     </td>
     <td>
+      {% if r.status == 'voided' %}—
+      {% else %}
       {% if r.kind == 'crm' and r.status != 'confirmed' and user.can('export.confirm') %}
       <form method="post" action="/exports/{{ r.code }}/confirm">
         <button class="link">確認已上傳 CRM</button>
       </form>
-      {% else %}—{% endif %}
+      {% endif %}
+      {# 確認過的不給作廢按鈕：CRM 已經入帳，重出就是第二次入帳。
+         端點自己也會擋，這裡只是不要讓人按了才被打回票 #}
+      {% if r.status == 'generated' and user.can('export.void') %}
+      <form method="post" action="/exports/{{ r.code }}/void" class="row">
+        <input name="reason" placeholder="作廢原因（必填）" required>
+        <button class="link danger">作廢</button>
+      </form>
+      {% endif %}
+      {% if r.status == 'confirmed' and user.can('export.void') %}
+      <div class="hint">已入帳，不能作廢；要更正請出沖銷列</div>
+      {% endif %}
+      {% endif %}
     </td>
   </tr>
   {% else %}

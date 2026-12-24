@@ -25,15 +25,16 @@
 
 <table>
   <thead><tr>
-    <th>#</th><th>檔名</th><th>格式</th><th>狀態</th>
+    <th>檔名</th><th>格式</th><th>狀態</th>
     <th class="num">成功</th><th class="num">失敗</th>
     <th>上傳時間</th><th>上傳者</th>
   </tr></thead>
   <tbody>
   {% for b in batches %}
   <tr>
-    <td><a href="/imports/{{ b.id }}">{{ b.id }}</a></td>
-    <td class="ellipsis" title="{{ b.filename }}">{{ b.filename }}</td>
+    <td class="ellipsis" title="{{ b.filename }}">
+      <a href="/imports/{{ b.id }}">{{ b.filename }}</a>
+    </td>
     <td>{{ b.profile_code }}</td>
     <td><span class="tag {{ b.status }}">{{ {'parsed':'待確認','committed':'已匯入'}.get(b.status, b.status) }}</span></td>
     <td class="num">{{ b.ok_rows }}</td>
@@ -42,7 +43,7 @@
     <td>{{ b.uploaded_by }}</td>
   </tr>
   {% else %}
-  <tr><td colspan="8" class="empty">還沒有匯入紀錄。</td></tr>
+  <tr><td colspan="7" class="empty">還沒有匯入紀錄。</td></tr>
   {% endfor %}
   </tbody>
 </table>

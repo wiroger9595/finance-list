@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 
@@ -25,7 +25,11 @@ LIST_LIMIT = 200
 
 KIND_LABELS = {exports.CRM: "CRM 出入金", exports.DATA: "資料匯出"}
 SOURCE_LABELS = {"periods": "週表", "contracts": "總表", "crm": "週表"}
-STATUS_LABELS = {exports.GENERATED: "已產生", exports.CONFIRMED: "已確認上傳"}
+STATUS_LABELS = {
+    exports.GENERATED: "已產生",
+    exports.CONFIRMED: "已確認上傳",
+    exports.VOIDED: "已作廢",
+}
 
 
 @router.get("")
@@ -70,4 +74,32 @@ async def confirm(request: Request, session: DbSession, user: Annotated[User, De
 
     session.commit()
     flash(request, f"{code} 已標記為上傳 CRM，記在你名下。", "success")
+    return RedirectResponse("/exports", status_code=303)
+
+
+@router.post("/{code}/void")
+async def void(
+    request: Request,
+    session: DbSession,
+    user: Annotated[User, Depends(require_perm("export.void"))],
+    code: str,
+    reason: Annotated[str, Form()] = "",
+):
+    record = session.scalar(select(ExportRecord).where(ExportRecord.code == code))
+    if record is None:
+        flash(request, f"找不到匯出紀錄 {code}。", "error")
+        return RedirectResponse("/exports", status_code=303)
+
+    try:
+        exports.void(session, record, actor=user.username, reason=reason)
+    except exports.CannotVoid as exc:
+        flash(request, str(exc), "error")
+        return RedirectResponse("/exports", status_code=303)
+
+    session.commit()
+    flash(
+        request,
+        f"{code} 已作廢，它帶走的 {record.row_count} 列回到「尚未匯出」，可以重新匯出。",
+        "info",
+    )
     return RedirectResponse("/exports", status_code=303)

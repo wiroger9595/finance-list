@@ -34,6 +34,7 @@ MATRIX: dict[str, set[str]] = {
     "mapping.edit": {ADMIN, OPERATOR},
     "import.commit": {ADMIN, REVIEWER},
     "export.confirm": {ADMIN, REVIEWER},
+    "export.void": {ADMIN, REVIEWER},
     "user.manage": {ADMIN},
 }
 

@@ -159,3 +159,109 @@ def test_confirm_uploaded_rejects_a_second_call(session):
     exports.confirm_uploaded(session, record, actor="robert")
     with pytest.raises(exports.AlreadyConfirmed):
         exports.confirm_uploaded(session, record, actor="someone-else")
+
+
+# ---- 作廢 ----
+# 規則（2026-12-24 Robert 拍板）：generated 可以作廢重出，confirmed 一律不行 ——
+# CRM 沒有防重機制，那邊已經入帳了，重出就是第二次入帳。
+
+
+def test_voiding_releases_the_rows_for_re_export(client, user, session):
+    """作廢之後那些列要真的回到「尚未匯出」，否則作廢等於沒用。"""
+    from app.models import BonusPeriod, Contract, ImportBatch, SourceProfile
+
+    session.add(SourceProfile(code="w", name="W", file_kind="csv", header_row=1))
+    session.flush()
+    batch = ImportBatch(filename="w.csv", file_sha256="z" * 64, file_size=1,
+                        profile_code="w", status="committed", uploaded_by="robert")
+    contract = Contract(buy_account="22168", trade_date=date(2026, 12, 1),
+                        amount_usd=100_000_000)
+    session.add_all([batch, contract])
+    session.flush()
+    period = BonusPeriod(contract_id=contract.id, period_start=date(2026, 12, 12),
+                         period_end=date(2026, 12, 18), batch_id=batch.id,
+                         subtotal=50_000_000)
+    session.add(period)
+    session.commit()
+
+    record = make_record(session)
+    exports.record_lines(session, export_code=record.code,
+                         source_kind=exports.PERIOD, source_ids=[period.id],
+                         amount_field="subtotal")
+    session.commit()
+
+    seen = exports.exported_lookup(session, source_kind=exports.PERIOD,
+                                   source_ids=[period.id], amount_field="subtotal")
+    assert period.id in seen, "前提：作廢之前它是已匯出"
+
+    exports.void(session, record, actor="wendy", reason="檔案傳錯給 CRM")
+    session.commit()
+
+    after = exports.exported_lookup(session, source_kind=exports.PERIOD,
+                                    source_ids=[period.id], amount_field="subtotal")
+    assert period.id not in after, "作廢之後要回到尚未匯出"
+
+    # 「只匯沒出過的」那個篩選也要跟著放行，否則重出時會被整批濾掉
+    released = set(session.scalars(
+        exports.exported_ids(source_kind=exports.PERIOD, amount_field="subtotal")
+    ))
+    assert period.id not in released
+
+    # export_line 是歷史，不該被刪掉
+    from app.models import ExportLine
+    assert session.scalar(select(ExportLine).where(
+        ExportLine.export_code == record.code)) is not None
+
+
+def test_a_confirmed_export_cannot_be_voided(session):
+    record = make_record(session)
+    exports.confirm_uploaded(session, record, actor="wendy")
+    session.commit()
+
+    with pytest.raises(exports.CannotVoid, match="已經確認上傳 CRM"):
+        exports.void(session, record, actor="wendy", reason="想重來")
+    assert record.status == exports.CONFIRMED
+
+
+def test_voiding_twice_is_refused(session):
+    record = make_record(session)
+    exports.void(session, record, actor="wendy", reason="第一次")
+    session.commit()
+
+    with pytest.raises(exports.CannotVoid, match="已經由 wendy 作廢過了"):
+        exports.void(session, record, actor="rita", reason="第二次")
+
+
+def test_void_reason_is_required(session):
+    record = make_record(session)
+    with pytest.raises(exports.CannotVoid, match="作廢原因"):
+        exports.void(session, record, actor="wendy", reason="   ")
+    assert record.status == exports.GENERATED
+
+
+def test_voiding_records_who_why_and_when(client, user, session):
+    record = make_record(session)
+    login(client)
+    response = client.post(f"/exports/{record.code}/void",
+                           data={"reason": "數字算錯"}, follow_redirects=True)
+
+    session.refresh(record)
+    assert record.status == exports.VOIDED
+    assert record.voided_by == "robert"
+    assert record.voided_at is not None
+    assert record.void_reason == "數字算錯"
+    assert "已作廢" in response.text
+
+    log = session.scalar(select(AuditLog).where(AuditLog.action == "export.voided"))
+    assert log.detail["reason"] == "數字算錯"
+
+
+def test_confirmed_export_shows_why_it_cannot_be_voided(client, user, session):
+    record = make_record(session)
+    exports.confirm_uploaded(session, record, actor="robert")
+    session.commit()
+
+    login(client)
+    page = client.get("/exports").text
+    assert "沖銷列" in page, "要講清楚更正的唯一出路，不是把按鈕藏起來就算"
+    assert f"/exports/{record.code}/void" not in page

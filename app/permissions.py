@@ -41,6 +41,7 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             "mapping.edit",
             "import.commit",
             "export.confirm",
+            "export.void",
             "user.manage",
         }
     ),
@@ -62,6 +63,7 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             "export.run",
             "import.commit",
             "export.confirm",
+            "export.void",
         }
     ),
     # export.run 不給唯讀：產檔會寫 ExportRecord、在來源列蓋章，蓋過的列之後

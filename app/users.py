@@ -9,6 +9,8 @@ Render 免費方案沒有 Shell，線上開不了帳號，所以這些動作必�
 
 from __future__ import annotations
 
+import secrets
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -16,6 +18,7 @@ from app.audit import record_action
 from app.auth import hash_password, verify_password
 from app.models import User
 from app.permissions import ADMIN, ROLE_PERMS
+from app.reset_tokens import make_token, reset_url
 
 MIN_PASSWORD_LENGTH = 10
 
@@ -62,18 +65,25 @@ def create_user(
     *,
     username: str,
     display_name: str,
+    email: str,
     role: str,
-    password: str,
     actor: str,
 ) -> User:
+    """建立帳號。不設密碼 —— 密碼由本人透過寄出去的連結自己設定。
+
+    admin 從頭到尾不知道任何人的密碼，權責分離才不會被「我有你的密碼」
+    這件事繞過去。
+    """
     username = username.strip()
     display_name = display_name.strip()
+    email = email.strip()
     if not username:
         raise UserRejected("帳號名稱不能空白。")
     if not display_name:
         raise UserRejected("顯示名稱不能空白。")
+    if not email:
+        raise UserRejected("email 不能空白 —— 設定密碼的連結要寄給他。")
     _validate_role(role)
-    validate_password(password)
 
     if session.scalar(select(User).where(User.username == username)) is not None:
         raise UserRejected(f"帳號 {username} 已經存在。")
@@ -81,9 +91,11 @@ def create_user(
     user = User(
         username=username,
         display_name=display_name,
+        email=email,
         role=role,
-        password_hash=hash_password(password),
-        # 初始密碼是 admin 設的，他現在知道這組密碼 —— 本人登入後必須換掉
+        # 放一組沒有人知道的密碼。不留空字串 —— 那會讓 password_hash 變成
+        # 一個可以被猜中的已知值
+        password_hash=hash_password(secrets.token_urlsafe(32)),
         must_change_password=True,
     )
     session.add(user)
@@ -97,6 +109,24 @@ def create_user(
         detail={"username": username, "role": role},
     )
     return user
+
+
+def set_email(session: Session, target: User, email: str, *, actor: str) -> User:
+    """補既有帳號的 email。沒有它就寄不出設定密碼的連結。"""
+    email = email.strip()
+    if not email:
+        raise UserRejected("email 不能空白。")
+
+    old_email, target.email = target.email, email
+    record_action(
+        session,
+        actor=actor,
+        action="user.email_changed",
+        object_type="user",
+        object_id=str(target.id),
+        detail={"username": target.username, "from": old_email, "to": email},
+    )
+    return target
 
 
 def change_role(session: Session, target: User, new_role: str, *, actor: str) -> User:
@@ -140,28 +170,49 @@ def set_active(session: Session, target: User, active: bool, *, actor: str) -> U
     return target
 
 
-def reset_password(session: Session, target: User, password: str, *, actor: str) -> User:
-    """admin 幫別人重設密碼。
+def issue_reset_link(session: Session, target: User, *, actor: str) -> str:
+    """簽一條設定密碼的連結給某個帳號，回傳網址。這裡不寄信，寄信是路由的事。
 
-    這件事本身就是繞過權責分離的缺口 —— 重設完就能登入成對方。擋不住，
-    所以改成讓對方下次登入必須改密碼，密碼被動過一定會被發現。
+    刻意不動 target 的任何欄位：簽 token 沒有副作用，所以信寄失敗時不會留下
+    「密碼已經換了但人收不到信」的半套狀態。
     """
     if target.username == actor:
-        # 重設會連帶設上 must_change_password，等於把自己關進改密碼頁。
-        # 自己要換密碼走 /password，那裡會驗目前的密碼
-        raise UserRejected("要換自己的密碼請用右上角的「改密碼」，不是重設。")
-    validate_password(password)
-    target.password_hash = hash_password(password)
-    target.must_change_password = True
+        # 自己換密碼走 /password，那裡會驗目前的密碼
+        raise UserRejected("要換自己的密碼請用右上角的「改密碼」。")
+    if not target.email:
+        raise UserRejected(
+            f"{target.username} 還沒有 email，連結寄不出去。請先補上 email。"
+        )
+
     record_action(
         session,
         actor=actor,
-        action="user.password_reset",
+        action="user.reset_link_sent",
         object_type="user",
         object_id=str(target.id),
         detail={"username": target.username},
     )
-    return target
+    return reset_url(make_token(target))
+
+
+def set_password_with_token(session: Session, user: User, new_password: str) -> User:
+    """使用者拿著連結設定自己的密碼。
+
+    呼叫端必須先用 reset_tokens.load_token 驗過 token。密碼一換，指紋就變，
+    那條連結同時失效 —— 一次性是這樣來的，不是靠一張 used 旗標。
+    """
+    validate_password(new_password, current_hash=user.password_hash)
+
+    user.password_hash = hash_password(new_password)
+    user.must_change_password = False
+    record_action(
+        session,
+        actor=user.username,
+        action="auth.password_set",
+        object_type="user",
+        object_id=str(user.id),
+    )
+    return user
 
 
 def change_own_password(session: Session, user: User, *, old: str, new: str) -> User:

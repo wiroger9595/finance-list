@@ -32,6 +32,9 @@ CONTRACT = "contract"
 
 GENERATED = "generated"
 CONFIRMED = "confirmed"
+# 作廢：這份檔不算數了，它帶走的列回到「尚未匯出」可以重出。
+# 只有 generated 能作廢 —— confirmed 代表 CRM 那邊已經真的入帳了
+VOIDED = "voided"
 
 class AlreadyConfirmed(Exception):
     """這份已經確認過了。重複確認會蓋掉原本的操作者與時間。"""
@@ -162,6 +165,46 @@ def confirm_uploaded(session: Session, record: ExportRecord, *, actor: str) -> N
     )
 
 
+class CannotVoid(Exception):
+    """這份匯出不能作廢。訊息直接顯示給操作者。"""
+
+
+def void(session: Session, record: ExportRecord, *, actor: str, reason: str) -> None:
+    """作廢這份匯出：它帶走的列回到「尚未匯出」，可以重新匯出。
+
+    confirmed 一律擋下。CRM 的批次上傳沒有任何防重機制，那邊已經真的入帳了，
+    作廢重出就是第二次入帳，而我們擋不住 —— CRM 不知道我們作廢了什麼。
+    要更正只能產生方向相反的沖銷列，走新的批次上傳。
+    （2026-12-24 Robert 拍板）
+
+    export_line 不刪：那是「這次匯出帶走了哪些列」的歷史，作廢的是匯出這件事
+    不是歷史本身。查詢端靠 status 排除就夠了。
+    """
+    reason = reason.strip()
+    if not reason:
+        raise CannotVoid("請寫下作廢原因 —— 事後要回答「為什麼作廢」只剩這裡。")
+    if record.status == CONFIRMED:
+        raise CannotVoid(
+            f"{record.code} 已經確認上傳 CRM，不能作廢。CRM 那邊已經入帳，"
+            "作廢重出會變成第二次入帳。要更正請產生方向相反的沖銷列，走新的批次。"
+        )
+    if record.status == VOIDED:
+        raise CannotVoid(f"{record.code} 已經由 {record.voided_by} 作廢過了。")
+
+    record.status = VOIDED
+    record.voided_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    record.voided_by = actor
+    record.void_reason = reason
+    record_action(
+        session,
+        actor=actor,
+        action="export.voided",
+        object_type="export_record",
+        object_id=record.code,
+        detail={"rows": record.row_count, "reason": reason},
+    )
+
+
 def record_lines(
     session: Session,
     *,
@@ -216,6 +259,7 @@ def exported_lookup(
         .where(
             ExportLine.source_kind == source_kind,
             ExportLine.source_id.in_(source_ids),
+            ExportRecord.status != VOIDED,
             ExportLine.amount_field.is_(None)
             if amount_field is None
             else ExportLine.amount_field == amount_field,
@@ -226,10 +270,19 @@ def exported_lookup(
 
 
 def exported_ids(*, source_kind: str, amount_field: str | None = None):
-    """子查詢：這個金額欄已經出過的來源列 id。給列表頁的「尚未匯出」篩選用。"""
-    return select(ExportLine.source_id).where(
-        ExportLine.source_kind == source_kind,
-        ExportLine.amount_field.is_(None)
-        if amount_field is None
-        else ExportLine.amount_field == amount_field,
+    """子查詢：這個金額欄已經出過的來源列 id。給列表頁的「尚未匯出」篩選用。
+
+    一定要 join export_record 把作廢的排除掉 —— 漏了這個，作廢之後「只匯
+    沒出過的」還是會把那些列濾掉，等於作廢了卻重出不了。
+    """
+    return (
+        select(ExportLine.source_id)
+        .join(ExportRecord, ExportRecord.code == ExportLine.export_code)
+        .where(
+            ExportLine.source_kind == source_kind,
+            ExportRecord.status != VOIDED,
+            ExportLine.amount_field.is_(None)
+            if amount_field is None
+            else ExportLine.amount_field == amount_field,
+        )
     )

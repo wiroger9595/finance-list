@@ -8,12 +8,19 @@
 </p>
 
 <table>
-  <thead><tr><th>帳號</th><th>顯示名稱</th><th>角色</th><th>狀態</th><th>建立時間</th><th>操作</th></tr></thead>
+  <thead><tr><th>帳號</th><th>顯示名稱</th><th>Email</th><th>角色</th><th>狀態</th><th>建立時間</th><th>操作</th></tr></thead>
   <tbody>
   {% for a in accounts %}
   <tr>
     <td>{{ a.username }}{% if a.username == user.username %} <span class="hint">（你）</span>{% endif %}</td>
     <td>{{ a.display_name }}</td>
+    <td>
+      <form method="post" action="/users/{{ a.id }}/email" class="row">
+        <input type="email" name="email" value="{{ a.email or '' }}"
+               placeholder="未填 —— 寄不出連結" required>
+        <button class="link" type="submit">存</button>
+      </form>
+    </td>
     <td>
       <form method="post" action="/users/{{ a.id }}/role" class="row">
         <select name="role">
@@ -38,14 +45,15 @@
         <button class="link" type="submit">啟用</button>
         {% endif %}
       </form>
-      <form method="post" action="/users/{{ a.id }}/password" class="row">
-        <input type="password" name="password" placeholder="新密碼" minlength="{{ min_password_length }}" required>
-        <button class="link" type="submit">重設密碼</button>
+      {% if a.username != user.username %}
+      <form method="post" action="/users/{{ a.id }}/reset" class="row">
+        <button class="link" type="submit">寄設定密碼連結</button>
       </form>
+      {% endif %}
     </td>
   </tr>
   {% else %}
-  <tr><td colspan="6" class="empty">還沒有任何帳號。</td></tr>
+  <tr><td colspan="7" class="empty">還沒有任何帳號。</td></tr>
   {% endfor %}
   </tbody>
 </table>
@@ -55,6 +63,7 @@
   <form method="post" action="/users" class="row">
     <label>帳號<input name="username" required pattern="[A-Za-z0-9_\-.]+"></label>
     <label>顯示名稱<input name="display_name" required></label>
+    <label>Email<input type="email" name="email" required></label>
     <label>角色
       <select name="role">
         {% for slug, label in role_names.items() %}
@@ -62,12 +71,11 @@
         {% endfor %}
       </select>
     </label>
-    <label>初始密碼<input type="password" name="password" minlength="{{ min_password_length }}" required></label>
     <button type="submit">新增</button>
   </form>
   <p class="hint">
-    初始密碼請當面或私訊交給本人 —— 他第一次登入時系統會要求他自己改掉，
-    改完之後你就不知道他的密碼了。
+    不用設初始密碼 —— 系統會寄一條連結給他，由他自己設定。
+    你從頭到尾不會知道任何人的密碼。
   </p>
 </div>
 {% endblock %}

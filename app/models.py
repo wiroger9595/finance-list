@@ -71,6 +71,9 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(64), unique=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     display_name: Mapped[str] = mapped_column(String(128))
+    # 可為空只是為了讓既有帳號能先存在；新建帳號時 app/users.py 會擋空值。
+    # 沒有 email 就收不到設定密碼的連結，等於這個帳號永遠登不進來
+    email: Mapped[str | None] = mapped_column(String(255))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # 預設是最小權限而不是最大：任何途徑塞進來的帳號，忘了指定角色也不會
     # 一上來就能按下確認匯入
@@ -403,6 +406,11 @@ class ExportRecord(Base):
     # 人工確認「這份已經上傳到 CRM 了」。需求第 6 節要求記下是誰、什麼時候
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
     confirmed_by: Mapped[str | None] = mapped_column(String(64))
+    # 作廢：這份不算數了，它帶走的列回到「尚未匯出」。只有 generated 能作廢，
+    # confirmed 代表 CRM 已經入帳，重出就是重複入帳
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime)
+    voided_by: Mapped[str | None] = mapped_column(String(64))
+    void_reason: Mapped[str | None] = mapped_column(String(255))
 
 
 class ExportLine(Base):

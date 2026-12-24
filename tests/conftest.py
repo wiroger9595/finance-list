@@ -82,3 +82,20 @@ def user(make_user) -> User:
     # 預設是 admin：絕大多數既有測試只是要「有人登入」，不是要測權限。
     # 權限本身由 test_permissions.py 與 test_rbac_routes.py 負責
     return make_user("robert")
+
+
+@pytest.fixture
+def outbox(monkeypatch):
+    """攔下寄出去的信。測試要能斷言「寄了什麼給誰」，而不是只看有沒有爆炸。"""
+    from app.mailer import get_mailer
+    from app.main import app
+
+    sent: list[dict] = []
+
+    class Collecting:
+        def send(self, *, to: str, subject: str, body: str) -> None:
+            sent.append({"to": to, "subject": subject, "body": body})
+
+    app.dependency_overrides[get_mailer] = lambda: Collecting()
+    yield sent
+    app.dependency_overrides.pop(get_mailer, None)

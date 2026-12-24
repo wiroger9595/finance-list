@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}設定密碼 · Finance List{% endblock %}
+{% block content %}
+<div class="card narrow">
+  <h1>設定密碼</h1>
+  <p class="hint">帳號：{{ account.username }}</p>
+  <form method="post" action="/reset/{{ token }}">
+    <label>新密碼<input type="password" name="new_password" autocomplete="new-password" minlength="10" autofocus required></label>
+    <p class="hint">至少 10 個字元。設定完成後這條連結就失效，舊的登入狀態也會一起失效。</p>
+    <button type="submit">設定密碼</button>
+  </form>
+</div>
+{% endblock %}

@@ -53,6 +53,16 @@ class Settings(BaseSettings):
     # 資料問題 —— 再送下去只是把幾百筆都變成要人工處理的爛攤子
     mt5_circuit_break_after: int = 3
 
+    # 寄信。log = 只寫進 log 不真的寄（預設），接上真實服務前就是這個。
+    mail_backend: str = "log"
+    mail_from: str = "finance-list@bksmarkets.com"
+    # 重設密碼的連結要絕對網址 —— 信裡的相對路徑點不開。部署時一定要改，
+    # 不然寄出去的連結會指向收信者自己的電腦
+    base_url: str = "http://127.0.0.1:8000"
+
+    # 重設連結的有效期。要等管理員用別的管道通知到人，太短會變成一直重寄
+    reset_token_max_age: int = 24 * 60 * 60
+
     @property
     def uses_turso(self) -> bool:
         return self.database_url_override is None and bool(self.turso_url and self.turso_token)

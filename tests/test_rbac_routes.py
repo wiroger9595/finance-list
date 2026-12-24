@@ -27,11 +27,13 @@ UNGUARDED = {
     "/login",
     "/logout",
     "/password",
+    "/reset/{token}",  # 收到連結的人正是登不進來的那個人，不能要求先登入
     "/openapi.json",
 }
 
 # 路徑參數填什麼都行 —— 權限擋在路由本體之前，根本走不到查資料那一步
-PATH_VALUES = {"batch_id": "999", "code": "nope", "field_id": "999", "user_id": "999"}
+PATH_VALUES = {"batch_id": "999", "code": "nope", "field_id": "999", "user_id": "999",
+               "token": "not-a-real-token"}
 
 
 def _perms_of(dependant) -> set[str]:
@@ -95,8 +97,8 @@ def test_the_guarded_route_count_matches_the_spec():
     # spec §1 的 19 個既有端點，加上帳號管理自己的 5 個。多了少了都該有人
     # 看一眼，不是默默通過
     routes = _guarded_routes()
-    assert len(routes) == 24
-    assert len([r for r in routes if r[1].startswith("/users")]) == 5
+    assert len(routes) == 26
+    assert len([r for r in routes if r[1].startswith("/users")]) == 6
 
 
 @pytest.mark.parametrize(

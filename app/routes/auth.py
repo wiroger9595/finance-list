@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 
-from app import users
+from app import reset_tokens, users
 from app.audit import record_action
 from app.auth import (
     DbSession,
@@ -96,6 +96,45 @@ async def change_password(
     login_session(request, user)
     flash(request, "密碼已更新。", "success")
     return RedirectResponse("/", status_code=303)
+
+
+# 設定／重設密碼的連結。未登入可達 —— 收到連結的人正是登不進來的那個人
+_BAD_LINK = "連結無效或已過期，請再找系統管理員要一條新的。"
+
+
+@router.get("/reset/{token}")
+async def reset_form(request: Request, session: DbSession, token: str):
+    target = reset_tokens.load_token(session, token)
+    if target is None:
+        flash(request, _BAD_LINK, "error")
+        return RedirectResponse("/login", status_code=303)
+    return render(request, "auth/reset.html", {"account": target, "token": token})
+
+
+@router.post("/reset/{token}")
+async def reset_submit(
+    request: Request,
+    session: DbSession,
+    token: str,
+    new_password: Annotated[str, Form()],
+):
+    # 每次都重新驗一遍：表單停在瀏覽器裡的這段時間，連結可能已經過期或被用掉
+    target = reset_tokens.load_token(session, token)
+    if target is None:
+        flash(request, _BAD_LINK, "error")
+        return RedirectResponse("/login", status_code=303)
+
+    try:
+        users.set_password_with_token(session, target, new_password)
+        session.commit()
+    except users.UserRejected as exc:
+        session.rollback()
+        flash(request, str(exc), "error")
+        return render(request, "auth/reset.html", {"account": target, "token": token})
+
+    # 不自動登入：密碼剛設好，讓他真的用一次新密碼，確認自己記得
+    flash(request, "密碼已設定，請用新密碼登入。", "success")
+    return RedirectResponse("/login", status_code=303)
 
 
 @router.post("/logout")
