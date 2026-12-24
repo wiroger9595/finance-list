@@ -103,3 +103,39 @@ def test_awaiting_mapping_batch_shows_on_the_list(logged_in, profile, session):
     page = logged_in.get("/imports")
 
     assert "待對照" in page.text
+
+
+def test_preview_uses_the_batch_snapshot_not_the_current_profile(
+    logged_in, profile, session
+):
+    """profile 之後被改，已解析批次的預覽頁顯示的仍是當時的欄位。"""
+    _upload(logged_in)
+    batch = session.scalars(select(ImportBatch)).one()
+    _confirm(logged_in, batch.id)
+
+    mapping = session.scalar(
+        select(FieldMapping).where(FieldMapping.target_field == "email")
+    )
+    mapping.display_name = "改過的顯示名稱"
+    session.commit()
+
+    page = logged_in.get(f"/imports/{batch.id}")
+
+    assert "改過的顯示名稱" not in page.text
+
+
+def test_preview_of_a_batch_without_a_snapshot_still_renders(
+    logged_in, profile, session
+):
+    """這道閘門之前的 committed 批次沒有快照，開預覽頁不能 500。"""
+    _upload(logged_in)
+    batch = session.scalars(select(ImportBatch)).one()
+    _confirm(logged_in, batch.id)
+    batch = session.get(ImportBatch, batch.id)
+    batch.mapping_snapshot = None
+    session.commit()
+
+    page = logged_in.get(f"/imports/{batch.id}")
+
+    assert page.status_code == 200
+    assert "buy_account" in page.text or "帳號" in page.text

@@ -196,10 +196,24 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
 
     profile = session.get(SourceProfile, batch.profile_code)
     # 金額在 DB 是 micros 整數，顯示時要還原成人看得懂的金額
-    money_fields = {m.target_field for m in profile.mappings if m.transform.startswith("money")}
+    # 顯示依據這批當時的快照，不是現在的 profile —— profile 之後被改過時，
+    # 預覽頁要畫的是「這批當時怎麼讀的」。NULL 代表這道閘門之前的舊批次，
+    # 退回讀 profile（不回填，回填等於編造它當時用了什麼）
+    display = batch.mapping_snapshot or [
+        {"target_field": m.target_field, "transform": m.transform,
+         "display_name": m.display_name, "source_column": m.source_column}
+        for m in profile.mappings
+    ]
+    money_fields = {
+        row["target_field"] for row in display
+        if (row.get("transform") or "").startswith("money")
+    }
     # (key, 顯示文字)：key 是 normalized 的鍵，維持英文 snake_case；
     # 只有表頭文字換成中文
-    fields = [(m.target_field, m.display_name or m.target_field) for m in profile.mappings]
+    fields = [
+        (row["target_field"], row.get("display_name") or row["target_field"])
+        for row in display
+    ]
 
     records = session.scalars(
         select(RawRecord)
