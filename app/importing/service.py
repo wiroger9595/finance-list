@@ -18,7 +18,7 @@ from datetime import date
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.audit import record_action
@@ -287,6 +287,23 @@ def apply_mapping(
     if problems := validate_pairs(profile.mappings, pairs, parsed.columns):
         raise ImportRejected("　".join(problems))
 
+    # 搶下這一列再動手。上面讀狀態到這裡之間隔著「從 DB 拉整份原始檔 + 解析
+    # 幾千列」，那個窗寬到足夠讓另一個 request 把同一批 commit 掉；真的發生時
+    # 已匯入批次的 raw_record 與快照會被換成一份從沒寫進正式資料的對照，
+    # 稽核紀錄就是假的。帶條件的 UPDATE 讓「確認沒被 commit」跟後面的寫入
+    # 在同一個 transaction 裡成為一件事，不是靠先讀後寫的運氣。
+    claimed = session.execute(
+        update(ImportBatch)
+        .where(ImportBatch.id == batch_id, ImportBatch.status != "committed")
+        .values(status="parsed")
+    )
+    if claimed.rowcount == 0:
+        session.rollback()
+        raise ImportRejected(
+            f"批次 #{batch_id} 在這段期間已經被確認匯入了，這次的對照沒有套用 ——"
+            "要改讀法請重新上傳這個檔案。"
+        )
+
     # 重做對照：舊的解析結果整個換掉，不是疊上去
     session.execute(delete(ImportErrorRow).where(ImportErrorRow.batch_id == batch_id))
     session.execute(delete(RawRecord).where(RawRecord.batch_id == batch_id))
@@ -323,7 +340,6 @@ def apply_mapping(
     bulk_insert(session, ImportErrorRow, errors)
 
     batch.mapping_snapshot = snapshot
-    batch.status = "parsed"
     batch.total_rows = len(parsed.rows)
     batch.ok_rows = len(records)
     batch.error_rows = len(parsed.rows) - len(records)
@@ -361,8 +377,12 @@ def commit_import(
         raise ImportRejected(f"找不到批次 #{batch_id}。")
     if batch.status == "committed":
         raise ImportRejected(f"批次 #{batch_id} 已經匯入過了。")
+    if batch.status == "awaiting_mapping":
+        raise ImportRejected(
+            f"批次 #{batch_id} 還沒確認欄位對照，不能匯入 —— 請先完成對照那一步。"
+        )
     if batch.status != "parsed":
-        raise ImportRejected(f"批次 #{batch_id} 狀態是 {batch.status}，不能匯入。")
+        raise ImportRejected(f"批次 #{batch_id} 還不能匯入。")
 
     # 權責分離：一個人從頭到尾把錯的數字推進正式資料，這是唯一的閘門。
     # 系統管理也擋 —— 擋的是流程不是信任。丟棄（discard_import）不擋，

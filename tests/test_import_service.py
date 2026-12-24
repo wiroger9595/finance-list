@@ -944,3 +944,68 @@ def test_mapping_is_recorded_in_the_audit_log(session, profile):
     )
     assert log.actor == UPLOADER
     assert log.detail["pairs"]["buy_account"] == "帳號"
+
+
+def test_remapping_loses_to_a_commit_that_lands_mid_flight(session, profile, monkeypatch):
+    """解析檔案的空檔裡別人按了確認匯入 —— 這次重做對照要整個放棄。
+
+    窗很寬：apply_mapping 讀完狀態之後要從 DB 拉整份原始檔再解析幾千列，
+    這期間另一個 request 可以把同一批 commit 掉。沒有這道防線的話，已匯入
+    批次的 raw_record 與 mapping_snapshot 會被換成一份從來沒寫進正式資料
+    的對照 —— 稽核紀錄就是假的。
+    """
+    import app.importing.service as service
+
+    staged = do_begin(session, CSV_OK)
+    do_apply(session, staged.batch.id)
+    before = session.get(ImportBatch, staged.batch.id).mapping_snapshot
+
+    real_parse = service.parse_file
+
+    def commit_behind_our_back(*args, **kwargs):
+        session.execute(
+            text("update import_batch set status='committed' where id=:i"),
+            {"i": staged.batch.id},
+        )
+        session.commit()
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(service, "parse_file", commit_behind_our_back)
+
+    with pytest.raises(ImportRejected, match="已經被確認匯入"):
+        do_apply(session, staged.batch.id, pairs={**PAIRS_OK, "email": None})
+
+    session.expire_all()
+    batch = session.get(ImportBatch, staged.batch.id)
+    assert batch.status == "committed"
+    assert batch.mapping_snapshot == before, "已匯入批次的快照不能被覆寫"
+    assert len(session.scalars(select(RawRecord)).all()) == 2, "原始列不能被換掉"
+
+
+def test_an_unmapped_batch_cannot_be_committed(session, profile):
+    """新狀態要落在 commit 那道閘門的外側。
+
+    commit_import 的判斷式沒有為了這個功能改過 —— 它「天然」就擋住了
+    awaiting_mapping，正因為如此才更需要測試釘住：哪天有人放寬那個判斷
+    式，沒有這條就沒人會發現未對照的批次可以直接入帳。
+    """
+    staged = do_begin(session, CSV_OK)
+
+    with pytest.raises(ImportRejected, match="還沒確認欄位對照"):
+        commit_import(session, staged.batch.id, actor=REVIEWER, accept_errors=False)
+
+    assert session.get(ImportBatch, staged.batch.id).status == "awaiting_mapping"
+
+
+def test_an_unmapped_batch_can_be_discarded_with_its_file(session, profile):
+    """對照對到一半不想要了，要丟得掉，而且原始檔跟著走。"""
+    from app.models import ImportFile
+
+    staged = do_begin(session, CSV_OK)
+    sha = staged.batch.file_sha256
+    batch_id = staged.batch.id
+
+    discard_import(session, batch_id, actor=UPLOADER)
+
+    assert session.get(ImportBatch, batch_id) is None
+    assert session.get(ImportFile, sha) is None

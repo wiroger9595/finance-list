@@ -8,8 +8,8 @@
   <dl class="meta">
     <dt>檔名</dt><dd>{{ batch.filename }}</dd>
     <dt>來源格式</dt><dd>{{ profile.name }}（{{ profile.code }}）</dd>
-    <dt>狀態</dt><dd><span class="tag {{ batch.status }}">{{ {'parsed':'待確認','committed':'已匯入'}.get(batch.status, batch.status) }}</span></dd>
-    <dt>總列數</dt><dd>{{ batch.total_rows }}（成功 {{ batch.ok_rows }}、失敗 {{ batch.error_rows }}）</dd>
+    <dt>狀態</dt><dd><span class="tag {{ batch.status }}">{{ {'awaiting_mapping':'待對照','parsed':'待確認','committed':'已匯入'}.get(batch.status, batch.status) }}</span></dd>
+    <dt>總列數</dt><dd>{% if batch.status == 'awaiting_mapping' %}{{ batch.total_rows }}（還沒對照，尚未讀進資料列）{% else %}{{ batch.total_rows }}（成功 {{ batch.ok_rows }}、失敗 {{ batch.error_rows }}）{% endif %}</dd>
     <dt>檔案雜湊</dt><dd><code class="hash">{{ batch.file_sha256 }}</code></dd>
     <dt>上傳</dt><dd>{{ batch.uploaded_at | dt }} by {{ batch.uploaded_by }}</dd>
     {% if batch.period_start %}
@@ -27,6 +27,19 @@
     期間是以上傳當下的日期推算的 —— 如果這是補匯舊檔，或 Eda 複製上週的檔忘了改表名，
     這批資料就會記到錯的期間。確認無誤再匯入。
   </p>
+  {% endif %}
+
+  {% if batch.status == 'awaiting_mapping' %}
+  {# 還沒對照，所以沒有列數也沒有東西可以確認 —— 但這頁不能是死路 #}
+  <div class="actions">
+    <p class="hint">這批還沒確認欄位對照，所以還沒有讀進任何資料列。</p>
+    <a class="button primary" href="/imports/{{ batch.id }}/mapping">去對照欄位</a>
+    {% if user.can('import.discard') %}
+    <form method="post" action="/imports/{{ batch.id }}/discard">
+      <button type="submit" class="danger">丟棄這批</button>
+    </form>
+    {% endif %}
+  </div>
   {% endif %}
 
   {% if batch.status == 'parsed' %}

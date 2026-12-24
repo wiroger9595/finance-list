@@ -139,3 +139,49 @@ def test_preview_of_a_batch_without_a_snapshot_still_renders(
 
     assert page.status_code == 200
     assert "buy_account" in page.text or "帳號" in page.text
+
+
+def test_awaiting_mapping_batch_has_a_way_out_of_its_detail_page(
+    logged_in, profile, session
+):
+    """從列表按上一頁、或打舊網址都會走到這頁，不能是死路。
+
+    這批還沒對照，所以沒有「確認匯入」可按；但要看得懂現在是什麼狀態，
+    而且要回得去對照頁、或是直接丟掉。
+    """
+    _upload(logged_in)
+    batch = session.scalars(select(ImportBatch)).one()
+
+    page = logged_in.get(f"/imports/{batch.id}")
+
+    assert page.status_code == 200
+    assert "待對照" in page.text
+    # 代號當 CSS class 是刻意的（跟列表頁一致），但不能當成文字顯示出來
+    assert ">awaiting_mapping<" not in page.text, "狀態代號不該流到畫面上"
+    assert f"/imports/{batch.id}/mapping" in page.text, "要回得去對照頁"
+    assert "丟棄這批" in page.text
+
+
+def test_committing_an_unmapped_batch_says_so_in_chinese(logged_in, profile, session):
+    _upload(logged_in)
+    batch = session.scalars(select(ImportBatch)).one()
+
+    logged_in.post(f"/imports/{batch.id}/commit", follow_redirects=False)
+    page = logged_in.get(f"/imports/{batch.id}")
+
+    assert "還沒確認欄位對照" in page.text
+    assert ">awaiting_mapping<" not in page.text
+
+
+def test_the_mapping_page_needs_the_upload_permission(client, make_user, profile, session):
+    """spec 點名的那條：沒有 import.upload 的人拿不到對照頁。
+
+    test_rbac_routes.py 的覆蓋率測試只數「有幾條路由掛了權限」，不驗掛的是
+    哪一個 —— 掛成 import.view 也會過。這裡釘住的是「唯讀的人進不來」。
+    """
+    make_user("vera", role="viewer")
+    client.post("/login", data={"username": "vera", "password": PASSWORD})
+
+    assert client.get("/imports/999/mapping", follow_redirects=False).status_code == 403
+    assert client.post("/imports/999/mapping", data={},
+                       follow_redirects=False).status_code == 403
