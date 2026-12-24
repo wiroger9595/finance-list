@@ -754,3 +754,170 @@ def test_profile_without_mappings_cannot_be_staged(session):
 
     with pytest.raises(ImportRejected, match="還沒有欄位對照設定"):
         do_begin(session, CSV_OK, profile_code="empty")
+
+
+PAIRS_OK = {"email": "客戶信箱", "buy_account": "帳號",
+            "amount_usd": "金額", "trade_date": "日期"}
+
+
+def do_apply(session, batch_id, pairs=None, actor=UPLOADER):
+    from app.importing.service import apply_mapping
+
+    return apply_mapping(session, batch_id, pairs=pairs or dict(PAIRS_OK), actor=actor)
+
+
+def test_rows_are_read_only_after_the_mapping_is_confirmed(session, profile):
+    staged = do_begin(session, CSV_OK)
+    result = do_apply(session, staged.batch.id)
+
+    assert result.batch.status == "parsed"
+    assert result.batch.ok_rows == 2
+    assert len(session.scalars(select(RawRecord)).all()) == 2
+
+
+def test_the_mapping_used_is_frozen_on_the_batch(session, profile):
+    """profile 之後怎麼改，都不該改變這批當時是怎麼讀的。"""
+    staged = do_begin(session, CSV_OK)
+    do_apply(session, staged.batch.id)
+
+    mapping = session.scalar(
+        select(FieldMapping).where(FieldMapping.target_field == "buy_account")
+    )
+    mapping.source_column = "完全不同的欄名"
+    session.commit()
+    session.expire_all()
+
+    snapshot = session.get(ImportBatch, staged.batch.id).mapping_snapshot
+    row = next(r for r in snapshot if r["target_field"] == "buy_account")
+    assert row["source_column"] == "帳號"
+
+
+def test_remapping_a_column_changes_what_gets_read(session, profile):
+    """這是整個功能的重點：Eda 改了欄名，匯入當下就能改對照。"""
+    moved = "客戶信箱,另一個帳號欄,金額,日期\nalice@example.com,0012345,100.00,2026-04-01\n"
+    staged = do_begin(session, moved)
+
+    do_apply(session, staged.batch.id, pairs={**PAIRS_OK, "buy_account": "另一個帳號欄"})
+
+    record = session.scalars(select(RawRecord)).one()
+    assert record.normalized["buy_account"] == "0012345"
+
+
+def test_identity_field_left_unmapped_is_rejected(session, profile):
+    staged = do_begin(session, CSV_OK)
+
+    with pytest.raises(ImportRejected, match="buy_account"):
+        do_apply(session, staged.batch.id, pairs={**PAIRS_OK, "buy_account": None})
+
+
+def test_two_fields_on_one_column_is_rejected(session, profile):
+    staged = do_begin(session, CSV_OK)
+
+    with pytest.raises(ImportRejected, match="金額"):
+        do_apply(session, staged.batch.id, pairs={**PAIRS_OK, "email": "金額"})
+
+
+def test_unmapped_optional_field_becomes_none_not_an_error(session, profile):
+    """沒對到的非身分欄位寫空值，不是錯誤列 —— Eda 某週少給一欄不該整批進不來。"""
+    staged = do_begin(session, CSV_OK)
+
+    result = do_apply(session, staged.batch.id, pairs={**PAIRS_OK, "email": None})
+
+    assert result.batch.error_rows == 0
+    record = session.scalars(select(RawRecord)).first()
+    assert record.normalized.get("email") is None
+
+
+def test_confirming_the_mapping_twice_replaces_the_rows(session, profile):
+    """兩個分頁各按一次，不能變成兩倍列數。"""
+    staged = do_begin(session, CSV_OK)
+    do_apply(session, staged.batch.id)
+    do_apply(session, staged.batch.id)
+
+    assert len(session.scalars(select(RawRecord)).all()) == 2
+    assert session.get(ImportBatch, staged.batch.id).ok_rows == 2
+
+
+def test_mapping_does_not_recalculate_the_period(session, weekly_profile, monkeypatch):
+    """週五上傳、週六才做對照時，這批仍然屬於上傳當下那一週。"""
+    import app.importing.service as service
+
+    weekly_profile.record_kind = "bonus_period"
+    session.commit()
+
+    monkeypatch.setattr(
+        service, "utcnow", lambda: datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    )
+    staged = do_begin(session, CSV_OK, filename="w.csv", profile_code=weekly_profile.code)
+    frozen = (staged.batch.period_start, staged.batch.period_end)
+
+    monkeypatch.setattr(
+        service, "utcnow", lambda: datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+    )
+    do_apply(session, staged.batch.id)
+
+    batch = session.get(ImportBatch, staged.batch.id)
+    assert (batch.period_start, batch.period_end) == frozen
+
+
+def test_identity_column_that_is_entirely_blank_does_not_crash(session, profile):
+    """整欄空白的來源欄被選成身分欄位 —— 不擋，但每一列都是無法識別。"""
+    blank = "客戶信箱,帳號,金額,日期\nalice@example.com,,100.00,2026-04-01\n"
+    staged = do_begin(session, blank)
+
+    result = do_apply(session, staged.batch.id)
+
+    assert result.batch.error_rows == 0
+    assert [d.status for d in result.decisions] == [RowStatus.UNIDENTIFIABLE]
+
+
+def test_mapping_ignores_a_field_the_profile_no_longer_has(session, profile):
+    """上傳後 profile 被改掉，使用者才回來按對照。"""
+    staged = do_begin(session, CSV_OK)
+    mapping = session.scalar(
+        select(FieldMapping).where(FieldMapping.target_field == "email")
+    )
+    session.delete(mapping)
+    session.commit()
+    # 正式環境每個 request 一個新 session，profile.mappings 必然是重新查的。
+    # 測試共用同一個 session 且 expire_on_commit=False，不 expire 的話父層
+    # collection 還留著剛刪掉的那筆 —— 那是測試的人工產物，不是程式行為。
+    session.expire(profile)
+
+    result = do_apply(session, staged.batch.id, pairs={k: v for k, v in PAIRS_OK.items()
+                                                       if k != "email"})
+
+    assert [r["target_field"] for r in result.batch.mapping_snapshot] == [
+        "buy_account", "amount_usd", "trade_date"
+    ]
+
+
+def test_committed_batch_cannot_be_remapped(session, profile):
+    staged = do_begin(session, CSV_OK)
+    do_apply(session, staged.batch.id)
+    commit_import(session, staged.batch.id, actor=REVIEWER, accept_errors=False)
+
+    with pytest.raises(ImportRejected, match="已經匯入"):
+        do_apply(session, staged.batch.id)
+
+
+def test_mapping_without_the_source_file_is_rejected(session, profile):
+    from app.models import ImportFile
+
+    staged = do_begin(session, CSV_OK)
+    session.delete(session.get(ImportFile, staged.batch.file_sha256))
+    session.commit()
+
+    with pytest.raises(ImportRejected, match="原始檔"):
+        do_apply(session, staged.batch.id)
+
+
+def test_mapping_is_recorded_in_the_audit_log(session, profile):
+    staged = do_begin(session, CSV_OK)
+    do_apply(session, staged.batch.id)
+
+    log = session.scalar(
+        select(AuditLog).where(AuditLog.action == "import.mapping")
+    )
+    assert log.actor == UPLOADER
+    assert log.detail["pairs"]["buy_account"] == "帳號"

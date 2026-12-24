@@ -18,12 +18,19 @@ from datetime import date
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.audit import record_action
 from app.errors import is_unique_violation
-from app.importing.mapper import MappingRule, map_row, missing_columns
+from app.importing.mapper import (
+    MappingRule,
+    build_snapshot,
+    map_row,
+    missing_columns,
+    rules_from_snapshot,
+    validate_pairs,
+)
 from app.importing.parser import ParserError, parse_file
 from app.importing.writing import (
     INSERT_CHUNK,
@@ -298,6 +305,118 @@ def preview_import(
         cells_dropped=parsed.cells_dropped,
         decisions=decisions,
         period_mismatch=period_mismatch,
+    )
+
+
+def apply_mapping(
+    session: Session,
+    batch_id: int,
+    *,
+    pairs: dict[str, str | None],
+    actor: str,
+) -> PreviewResult:
+    """確認欄位對照，據此解析全部資料列。
+
+    pairs 的方向是「內部欄位 → 來源欄名」，與畫面的視覺方向相反：transform
+    掛在內部欄位上，而「一個內部欄位只能有一個來源」是真的約束，反過來不是。
+    用 dict 表達就天然擋掉同一個內部欄位對兩次。
+
+    可以重做 —— 對照選錯時的出路不該是「丟棄整批重傳」，檔案已經在
+    ImportFile 裡了。已匯入的批次當然不行。
+    """
+    batch = session.get(ImportBatch, batch_id)
+    if batch is None:
+        raise ImportRejected(f"找不到批次 #{batch_id}。")
+    if batch.status == "committed":
+        raise ImportRejected(
+            f"批次 #{batch_id} 已經匯入過了，不能重做對照 —— 請重新上傳這個檔案。"
+        )
+
+    profile = session.get(SourceProfile, batch.profile_code)
+    if profile is None:
+        raise ImportRejected(f"找不到來源格式「{batch.profile_code}」。")
+    if not profile.mappings:
+        raise ImportRejected(
+            f"來源格式「{profile.name}」的欄位對照設定已經被清空，無法決定這批怎麼讀。"
+        )
+
+    stored = session.get(ImportFile, batch.file_sha256)
+    if stored is None:
+        raise ImportRejected(
+            f"批次 #{batch_id} 的原始檔已經不在系統裡，請重新上傳這個檔案。"
+        )
+
+    try:
+        parsed = parse_file(
+            stored.content, profile.file_kind, profile.sheet_name, profile.header_row,
+            profile.sheet_index,
+        )
+    except ParserError as exc:
+        raise ImportRejected(str(exc)) from exc
+
+    # profile 可能在上傳之後被改過，所以拿當下的 mappings 重新驗證
+    known = {m.target_field for m in profile.mappings}
+    pairs = {k: v for k, v in pairs.items() if k in known}
+    if problems := validate_pairs(profile.mappings, pairs, parsed.columns):
+        raise ImportRejected("　".join(problems))
+
+    # 重做對照：舊的解析結果整個換掉，不是疊上去
+    session.execute(delete(ImportErrorRow).where(ImportErrorRow.batch_id == batch_id))
+    session.execute(delete(RawRecord).where(RawRecord.batch_id == batch_id))
+
+    snapshot = build_snapshot(profile.mappings, pairs)
+    rules = rules_from_snapshot(snapshot)
+
+    records: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for row in parsed.rows:
+        mapped = map_row(row.row_number, row.values, rules)
+        if mapped.ok:
+            records.append(
+                {
+                    "batch_id": batch.id,
+                    "source_row_number": row.row_number,
+                    "normalized": mapped.normalized,
+                    "raw": row.values,
+                }
+            )
+        else:
+            errors.extend(
+                {
+                    "batch_id": batch.id,
+                    "row_number": row.row_number,
+                    "column_name": err.column,
+                    "reason": err.reason,
+                    "raw_text": str(row.values.get(err.column)),
+                }
+                for err in mapped.errors
+            )
+
+    bulk_insert(session, RawRecord, records)
+    bulk_insert(session, ImportErrorRow, errors)
+
+    batch.mapping_snapshot = snapshot
+    batch.status = "parsed"
+    batch.total_rows = len(parsed.rows)
+    batch.ok_rows = len(records)
+    batch.error_rows = len(parsed.rows) - len(records)
+
+    record_action(
+        session,
+        actor=actor,
+        action="import.mapping",
+        object_type="import_batch",
+        object_id=str(batch.id),
+        detail={"pairs": pairs, "columns": list(parsed.columns)},
+    )
+    session.commit()
+
+    decisions = classify_for(session, profile, records, batch.period_start)
+    return PreviewResult(
+        batch=batch,
+        blank_rows_skipped=parsed.blank_rows_skipped,
+        cells_dropped=parsed.cells_dropped,
+        decisions=decisions,
     )
 
 
