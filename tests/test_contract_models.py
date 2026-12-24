@@ -64,3 +64,40 @@ def test_conditional_money_columns_are_nullable(session, batch):
                             batch_id=batch.id))
     session.commit()
     assert session.query(BonusPeriod).one().bonus_7day is None
+
+
+def test_batch_remembers_the_mapping_it_was_read_with(session):
+    """快照是獨立的一份，不是指向 field_mapping —— profile 之後怎麼改都不該動到它。"""
+    from app.models import ImportBatch, SourceProfile
+
+    session.add(SourceProfile(code="p", name="p", file_kind="csv"))
+    session.flush()
+    batch = ImportBatch(
+        filename="eda.csv", file_sha256="a" * 64, file_size=10,
+        profile_code="p", status="awaiting_mapping", uploaded_by="robert",
+        mapping_snapshot=[
+            {"target_field": "buy_account", "source_column": "帳 號A",
+             "transform": "account_no", "required": False, "display_name": "買入帳號"}
+        ],
+    )
+    session.add(batch)
+    session.commit()
+    session.expire_all()
+
+    reloaded = session.get(ImportBatch, batch.id)
+    assert reloaded.mapping_snapshot[0]["source_column"] == "帳 號A"
+
+
+def test_batch_without_a_snapshot_is_valid(session):
+    """既有的 committed 批次沒有快照，載入時不能炸。"""
+    from app.models import ImportBatch, SourceProfile
+
+    session.add(SourceProfile(code="p", name="p", file_kind="csv"))
+    session.flush()
+    batch = ImportBatch(
+        filename="old.csv", file_sha256="b" * 64, file_size=10,
+        profile_code="p", status="committed", uploaded_by="robert",
+    )
+    session.add(batch)
+    session.commit()
+    assert session.get(ImportBatch, batch.id).mapping_snapshot is None

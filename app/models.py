@@ -197,6 +197,10 @@ class ImportBatch(Base):
     # 來源工作表的名稱。週表的期間寫在表名裡，而表名是人取的、會忘記改 ——
     # 留著它，預覽頁才講得出「表名寫的是上一期」
     sheet_name: Mapped[str | None] = mapped_column(String(128))
+    # 這批實際用的欄位對照，確認當下從 profile 複製的完整快照。不是指向
+    # field_mapping —— profile 之後怎麼改，都不該改變「這批資料當時是怎麼
+    # 讀進來的」。None = 這道閘門之前就存在的舊批次，顯示時退回讀 profile
+    mapping_snapshot: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)
     committed_at: Mapped[datetime | None] = mapped_column(DateTime)
     committed_by: Mapped[str | None] = mapped_column(String(64))
     total_rows: Mapped[int] = mapped_column(Integer, default=0)
