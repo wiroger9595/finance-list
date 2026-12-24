@@ -308,6 +308,47 @@ def preview_import(
     )
 
 
+def default_pairs(
+    session: Session, profile: SourceProfile, columns: Sequence[str]
+) -> tuple[dict[str, str | None], str]:
+    """對照畫面的預設選擇，以及它是從哪來的。
+
+    先找這個 profile 上一批 committed 的快照：Eda 永久改格式時，修一次之後
+    下次的預設值就是對的，而 profile 一行都不會被寫。沒有歷史才退回 profile。
+
+    內部欄位的清單一律來自 profile.mappings，不是快照 —— profile 新增欄位
+    之後，對照畫面要看得到那個新欄位。
+    """
+    present = set(columns)
+    remembered: dict[str, str | None] = {}
+    source = "profile"
+
+    last = session.scalar(
+        select(ImportBatch)
+        .where(
+            ImportBatch.profile_code == profile.code,
+            ImportBatch.status == "committed",
+            ImportBatch.mapping_snapshot.is_not(None),
+        )
+        .order_by(ImportBatch.committed_at.desc())
+        .limit(1)
+    )
+    if last is not None:
+        remembered = {
+            row["target_field"]: row.get("source_column")
+            for row in last.mapping_snapshot or []
+        }
+        source = "last_batch"
+
+    pairs: dict[str, str | None] = {}
+    for m in profile.mappings:
+        candidate = remembered.get(m.target_field, m.source_column)
+        # 記得的欄名這次不存在就留空，不要讓畫面指向一個不在檔案裡的欄位
+        pairs[m.target_field] = candidate if candidate in present else None
+
+    return pairs, source
+
+
 def apply_mapping(
     session: Session,
     batch_id: int,

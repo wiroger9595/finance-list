@@ -733,8 +733,9 @@ def test_staged_upload_stores_the_source_file(session, profile):
     assert stored.content.decode("utf-8") == CSV_OK
 
 
-@pytest.mark.skip(reason="等 Task 5 的 apply_default_mapping")
-def test_duplicate_file_is_blocked_before_a_batch_is_even_staged(session, profile):
+def test_duplicate_file_is_blocked_before_a_batch_is_even_staged(
+    session, profile, apply_default_mapping
+):
     """已經匯過的檔案要立刻擋，不該先叫人對照半天再說收過了。"""
     staged = do_begin(session, CSV_OK)
     apply_default_mapping(session, staged)

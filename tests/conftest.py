@@ -99,3 +99,20 @@ def outbox(monkeypatch):
     app.dependency_overrides[get_mailer] = lambda: Collecting()
     yield sent
     app.dependency_overrides.pop(get_mailer, None)
+
+
+@pytest.fixture
+def apply_default_mapping():
+    """用 profile 的預設配對直接走完對照那一步。
+
+    多數既有測試要測的不是對照本身，而是對照之後的事 —— 這個 helper 讓它們
+    不用在每個測試裡重寫一次配對。
+    """
+    from app.importing.service import apply_mapping, default_pairs
+
+    def _apply(session, staged, actor: str = "robert"):
+        profile = staged.batch.profile
+        pairs, _ = default_pairs(session, profile, staged.columns)
+        return apply_mapping(session, staged.batch.id, pairs=pairs, actor=actor)
+
+    return _apply
