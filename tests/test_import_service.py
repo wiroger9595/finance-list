@@ -696,3 +696,61 @@ def test_uploader_can_still_discard_their_own_batch(session, profile):
     batch = do_preview(session, CSV_OK, filename="oops.csv").batch
     discard_import(session, batch.id, actor=UPLOADER)
     assert session.get(ImportBatch, batch.id) is None
+
+
+def do_begin(session, text, filename="eda.csv", profile_code="eda_daily"):
+    from app.importing.service import begin_import
+
+    return begin_import(
+        session, data=text.encode("utf-8"), filename=filename,
+        profile_code=profile_code, actor=UPLOADER,
+    )
+
+
+def test_upload_stages_the_batch_without_reading_any_row(session, profile):
+    """上傳只看標題列 —— 對照還沒確認，不知道該怎麼讀資料列。"""
+    staged = do_begin(session, CSV_OK)
+
+    assert staged.batch.status == "awaiting_mapping"
+    assert session.scalars(select(RawRecord)).all() == []
+    assert staged.batch.ok_rows == 0
+
+
+def test_upload_reports_the_columns_the_file_actually_has(session, profile):
+    staged = do_begin(session, CSV_OK)
+
+    assert staged.columns == ["客戶信箱", "帳號", "金額", "日期"]
+
+
+def test_staged_upload_stores_the_source_file(session, profile):
+    """檔案一上傳就落地，對照畫面隔天再回來也不用重傳。"""
+    from app.models import ImportFile
+
+    staged = do_begin(session, CSV_OK)
+
+    stored = session.get(ImportFile, staged.batch.file_sha256)
+    assert stored is not None
+    assert stored.content.decode("utf-8") == CSV_OK
+
+
+@pytest.mark.skip(reason="等 Task 5 的 apply_default_mapping")
+def test_duplicate_file_is_blocked_before_a_batch_is_even_staged(session, profile):
+    """已經匯過的檔案要立刻擋，不該先叫人對照半天再說收過了。"""
+    staged = do_begin(session, CSV_OK)
+    apply_default_mapping(session, staged)
+    commit_import(session, staged.batch.id, actor=REVIEWER, accept_errors=False)
+
+    before = len(session.scalars(select(ImportBatch)).all())
+    with pytest.raises(DuplicateImport):
+        do_begin(session, CSV_OK)
+
+    assert len(session.scalars(select(ImportBatch)).all()) == before
+
+
+def test_profile_without_mappings_cannot_be_staged(session):
+    """沒有欄位對照設定的話，對照畫面是空的 —— 上傳當下就擋。"""
+    session.add(SourceProfile(code="empty", name="空的", file_kind="csv", header_row=1))
+    session.commit()
+
+    with pytest.raises(ImportRejected, match="還沒有欄位對照設定"):
+        do_begin(session, CSV_OK, profile_code="empty")

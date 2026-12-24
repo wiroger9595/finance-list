@@ -110,6 +110,85 @@ def find_committed_duplicate(
     )
 
 
+@dataclass
+class StagedUpload:
+    batch: ImportBatch
+    # 檔案實際的欄位，對照畫面的左欄
+    columns: list[str]
+    # 表名解析得出來、但與推算的期間不一致（警告用，不擋）
+    period_mismatch: tuple[date, date] | None = None
+
+
+def begin_import(
+    session: Session,
+    *,
+    data: bytes,
+    filename: str,
+    profile_code: str,
+    actor: str,
+    content_type: str | None = None,
+) -> StagedUpload:
+    """收下檔案，建一個等待欄位對照的批次。不解析任何資料列。
+
+    期間在這裡就凍結：週五上傳、隔天才做對照與確認時，這批資料仍然屬於
+    上傳當下那一週（spec §3）。
+    """
+    profile = session.get(SourceProfile, profile_code)
+    if profile is None:
+        raise ImportRejected(f"找不到來源格式「{profile_code}」。")
+    if not profile.mappings:
+        raise ImportRejected(
+            f"來源格式「{profile.name}」還沒有欄位對照設定，請先到對照設定頁新增。"
+        )
+
+    file_sha256 = sha256_of(data)
+    if existing := find_committed_duplicate(session, file_sha256, profile_code):
+        raise DuplicateImport(existing)
+
+    try:
+        parsed = parse_file(
+            data, profile.file_kind, profile.sheet_name, profile.header_row,
+            profile.sheet_index,
+        )
+    except ParserError as exc:
+        raise ImportRejected(str(exc)) from exc
+
+    period: tuple[date, date] | None = None
+    period_mismatch: tuple[date, date] | None = None
+    if profile.record_kind == "bonus_period":
+        period = week_period(utcnow())
+        # 表名只拿來比對示警：它是人取的、會忘記改，讀不出來不是錯誤
+        from_name = parse_period_from_sheet_name(parsed.sheet_name or "")
+        if from_name is not None and from_name != period:
+            period_mismatch = from_name
+
+    batch = ImportBatch(
+        filename=filename,
+        file_sha256=file_sha256,
+        file_size=len(data),
+        profile_code=profile_code,
+        status="awaiting_mapping",
+        uploaded_by=actor,
+        total_rows=len(parsed.rows),
+        period_start=period[0] if period else None,
+        period_end=period[1] if period else None,
+        sheet_name=parsed.sheet_name,
+    )
+    session.add(batch)
+    session.flush()
+
+    # 同一份內容只存一次 —— 一個檔案的兩張工作表是兩個批次，內容是同一份
+    if session.get(ImportFile, file_sha256) is None:
+        session.add(
+            ImportFile(sha256=file_sha256, content=data, content_type=content_type)
+        )
+    session.commit()
+
+    return StagedUpload(
+        batch=batch, columns=list(parsed.columns), period_mismatch=period_mismatch
+    )
+
+
 def preview_import(
     session: Session,
     *,
