@@ -99,7 +99,8 @@ def test_the_guarded_route_count_matches_the_spec():
     # 兩個（GET/POST /periods/generate），再加上作廢已匯入批次一個
     # （POST /imports/{batch_id}/void）。多了少了都該有人看一眼，不是默默通過
     routes = _guarded_routes()
-    assert len(routes) == 31
+    # 29 = 31 − /periods/generate 的 GET+POST（定案併進匯出，2026-12-29）
+    assert len(routes) == 29
     assert len([r for r in routes if r[1].startswith("/users")]) == 6
 
 

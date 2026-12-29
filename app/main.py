@@ -17,7 +17,6 @@ from app.routes import exports as export_routes
 from app.routes import imports as import_routes
 from app.routes import mappings as mapping_routes
 from app.routes import users as user_routes
-from app.routes import weekly as weekly_routes
 from app.schema import describe_pending, pending_revisions
 from app.web import render
 
@@ -55,7 +54,6 @@ app.include_router(mapping_routes.router)
 app.include_router(data_routes.router)
 app.include_router(export_routes.router)
 app.include_router(user_routes.router)
-app.include_router(weekly_routes.router)
 
 
 @app.exception_handler(NotAuthenticated)

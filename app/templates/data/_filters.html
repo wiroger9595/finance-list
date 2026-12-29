@@ -1,7 +1,26 @@
 {# 篩選列。控制項依 FilterField.kind 產生，兩個頁面共用同一份。
    加一個篩選欄位只要改路由的欄位定義，這裡不用動。 #}
-{% macro filter_bar(fields, values, errors, options, export_path, amount_fields=None) %}
+{% macro filter_bar(fields, values, errors, options, export_path, amount_fields=None, period=None) %}
 <form class="filters" data-filters autocomplete="off">
+  {# period：週表「看哪一段」的起訖。它跟其他欄位不一樣 —— 不只是篩選，還決定
+     要算哪一段（沒快照時從總表現算的就是這一段），所以名字是 period/period_end
+     而不是 payout_date.from/.to。
+
+     它一定要在這張 form 裡：filters.js 只讀 [data-filters]，即時篩選的 partial
+     請求、replaceState 重寫的網址、匯出連結三個都從它算出來。放到另一張 form
+     就會掉期間，按匯出跑去匯本期那一段的錢。
+
+     data-keep：按「清除」清的是篩選條件，不是「你在看哪一段」。 #}
+  {% if period %}
+  <div class="field two">
+    <label>發放日</label>
+    <span class="range">
+      <input type="date" name="period" value="{{ period.period or '' }}" data-keep>
+      <span class="dash">～</span>
+      <input type="date" name="period_end" value="{{ period.period_end or '' }}" data-keep>
+    </span>
+  </div>
+  {% endif %}
   {% for f in fields %}
   <div class="field {% if f.kind in ('text', 'select', 'presence') %}one{% else %}two{% endif %}">
     <label>{{ f.label }}</label>
@@ -59,10 +78,12 @@
     <span class="range">
       <button type="button" data-clear>清除</button>
       {# export_path 是 None 代表這批資料還不能匯出（例如週表的試算狀態）。
-         直接不給按 —— 按鈕留著卻按不動只會讓人一直試 #}
+         直接不給按 —— 按鈕留著卻按不動只會讓人一直試。
+         期間也進 server 端算好的 href：filters.js 還沒載入就按得下去 #}
       {% if export_path %}
-      <a class="button" data-export href="{{ export_path }}?format=xlsx">匯出 Excel</a>
-      <a class="button" data-export href="{{ export_path }}?format=csv">匯出 CSV</a>
+      {% set carried_qs = (period or {}) | urlencode %}
+      <a class="button" data-export href="{{ export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=xlsx">匯出 Excel</a>
+      <a class="button" data-export href="{{ export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=csv">匯出 CSV</a>
       {% endif %}
     </span>
   </div>

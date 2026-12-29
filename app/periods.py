@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from app.config import get_settings
+from app.models import utcnow
 
 # 週六 = weekday() 5
 _PERIOD_START_WEEKDAY = 5
@@ -40,6 +41,15 @@ def week_period(at: datetime) -> tuple[date, date]:
         # 小時 —— 剛好夠把週六凌晨的批次推回上一期，而且不會報錯
         raise ValueError(f"week_period 需要帶時區的 datetime，收到 naive 的 {at!r}")
     return period_of(at.astimezone(ZoneInfo(get_settings().display_timezone)).date())
+
+
+def today() -> date:
+    """台北的今天。
+
+    跟 week_period 同一個理由：期間的邊界是給人看的邊界，拿 UTC 的日期判
+    會在台北的早上 8 點前差一天。
+    """
+    return utcnow().astimezone(ZoneInfo(get_settings().display_timezone)).date()
 
 
 def parse_period_from_sheet_name(name: str) -> tuple[date, date] | None:

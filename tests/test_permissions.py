@@ -38,7 +38,6 @@ MATRIX: dict[str, set[str]] = {
     "export.void": {ADMIN, REVIEWER},
     "user.manage": {ADMIN},
     # 產生週表會寫快照，重算還會改掉既有的金額 —— 不是唯讀，也不是審核動作
-    "weekly.generate": {ADMIN, OPERATOR},
 }
 
 

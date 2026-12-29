@@ -4,6 +4,21 @@
 <h1>產生週表</h1>
 <p class="hint">{{ period_start }} ～ {{ period_end }}　規則版本 {{ report.rule_version }}</p>
 
+{# 這一期還沒過完。/periods 的預設是本期，所以一打開頁面就按「產生週表…」
+   正好會走到這裡 —— 按下去就把一個還在進行中的期間定案成快照，而快照是
+   「已發放的錢」的憑據（spec §3）。不擋，補算與提前試跑都是合理的用法，
+   但要在按下去之前講一聲。 #}
+{% if unfinished %}
+<div class="warn-box">
+  <h2>這一期還沒結束</h2>
+  <p>
+    今天是 {{ today }}，這一段要到 {{ period_end }} 才結束。現在定案，等於把<strong>還沒走完的一期</strong>
+    寫成快照 —— 之後總表再進新的資料、或剩下這幾天還有合約要算，這份快照都不會跟著變。
+  </p>
+  <p class="hint">補算、提前試跑是合理的；但如果你只是想看看這一期長什麼樣，<strong>回週表看試算就好</strong>，不用產生。</p>
+</div>
+{% endif %}
+
 {# 已匯出又要被改掉的列放在最上面。那筆錢可能已經上傳 CRM，快照悄悄換成新
    數字之後就再也對不回去 —— 這是這一頁唯一真正危險的事 #}
 {% if risky %}
@@ -37,9 +52,11 @@
   <tr><th>金額會變動</th><td>{{ changes | length }} 列{% if risky %}，其中 {{ risky | length }} 列已匯出{% endif %}</td></tr>
 </table>
 
-{% if collision.merged_rows %}
+{# 紅框只在「這一期真的少發」時出現。撞號大多發生在很久以前的合約上，
+   拿全域數字每一期都警告一次，真正少發的那幾期反而被淹掉。 #}
+{% if collision.affected_rows %}
 <div class="warn-box">
-  <h2>總表有 {{ collision.merged_rows }} 列因為撞號被合併</h2>
+  <h2>這一期有 {{ collision.affected_rows }} 列因為撞號被合併</h2>
   <p>
     「買入帳號＋進場日」在總表裡不唯一，撞號的那幾列是<strong>不同的錢</strong>（同一個帳號同一天簽的不同金額合約），
     匯入時只留得下一列。所以這一期算出來的金額是<strong>不完整</strong>的。
@@ -48,6 +65,12 @@
   <p class="hint">已請 Eda 在總表加一欄不重複的列編號（docs/eda-問題清單.md A0）。在那之前這份報表不能當成「全部」看待。</p>
   <ul>{% for group in collision.groups %}<li>{{ group }}</li>{% endfor %}</ul>
 </div>
+{% elif collision.merged_rows %}
+{# 撞號存在但沒影響這一期 —— 講一聲就好，不要用紅框 #}
+<p class="hint">
+  總表有 {{ collision.merged_rows }} 列「買入帳號＋進場日」撞號，但沒有一列落在這一期，
+  所以這一期的金額是完整的。
+</p>
 {% endif %}
 
 {% if blocked %}

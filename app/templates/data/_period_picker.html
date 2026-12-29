@@ -12,10 +12,10 @@
     <label>結束
       <input type="date" name="period_end" value="{{ current_end or '' }}">
     </label>
+    {# 只有一顆按鈕：定案與匯出合併成一個動作，按匯出就順便把這一期定案
+       （使用者決定，2026-12-29）。原本這裡還有「產生週表…」，那是兩步做
+       一件事。 #}
     <button type="submit">{{ action_label }}</button>
-    {% if user.can('weekly.generate') %}
-    <button type="submit" formaction="/periods/generate">產生週表…</button>
-    {% endif %}
   </form>
 </div>
 {% endmacro %}

@@ -4,7 +4,7 @@
   <thead><tr>
     <th>進場日期</th><th>買入帳號</th><th>賣出帳號</th><th>姓名</th>
     <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率</th>
-    <th class="num">小計</th><th>已匯出</th><th>發放</th>
+    <th class="num">小計</th><th>已匯出</th>
   </tr></thead>
   <tbody>
   {% for c in rows %}
@@ -41,10 +41,9 @@
       {%- else -%}<span class="not-exported">尚未匯出</span>{%- endif -%}
     </td>
     {# 帶著帳號跳去週表：看這張合約這一期（或最近產生的那一期）發了多少 #}
-    <td><a href="/periods?q={{ c.buy_account }}">發放</a></td>
   </tr>
   {% else %}
-  <tr><td colspan="10" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
+  <tr><td colspan="9" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>

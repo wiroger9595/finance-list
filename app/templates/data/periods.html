@@ -1,45 +1,17 @@
 {% extends "base.html" %}
 {% from "data/_filters.html" import filter_bar %}
-{% from "data/_period_picker.html" import period_picker %}
 {% block title %}週表 · Finance List{% endblock %}
 {% block content %}
 <h1>週表</h1>
 <p class="hint">
-  系統從總表算出來的發放，一列是「合約 + 發放日」。上面的開始與結束決定看哪一段 ——
+  系統從總表算出來的發放，一列是「合約 + 發放日」。篩選列第一個「發放日」決定看哪一段 ——
   填的是發放日，不一定要剛好是一期的頭尾。
 </p>
 
-{{ period_picker(weekly_period, weekly_period_end, user, '看這一段') }}
-
-<h2>{{ weekly_period }} ～ {{ weekly_period_end }}</h2>
-{% if weekly_reports %}
-<p class="hint">
-  {{ weekly_rows | length }} 列，小計合計 NT$ {{ weekly_subtotal | twd }}。
-  出自 {{ weekly_reports | length }} 份快照：
-  {%- for r in weekly_reports %}
-  {{ r.period_start }}～{{ r.period_end }}（{{ r.generated_at | dt }} 由 {{ r.generated_by }}，規則 {{ r.rule_version }}）
-  {%- if not loop.last %}、{% endif %}
-  {%- endfor %}
-</p>
-{% for r in weekly_reports if r.collision_contracts %}
-<p class="hint warn">
-  {{ r.period_start }}～{{ r.period_end }} 有 {{ r.collision_contracts }} 列因為「買入帳號＋進場日」撞號被合併 ——
-  撞號的是不同的錢，所以這一段的金額<strong>不完整、會少發</strong>。
-  已請 Eda 在總表加一欄不重複的列編號（docs/eda-問題清單.md A0）。
-</p>
-{% endfor %}
-{% else %}
-{# 還沒產生快照時下面顯示的是現算的結果，不是空白 —— 但要講清楚它還沒定案 #}
-<p class="hint warn">
-  這段期間<strong>還沒有產生過快照</strong>，以下是依目前總表<strong>試算</strong>的結果：
-  總表之後再改，這些數字就會跟著變，也不能匯出。
-  {% if user.can('weekly.generate') %}用上面的「產生週表…」定案。{% endif %}
-</p>
-{% endif %}
-
 {# 試算狀態不給匯出：沒定案的數字變成檔案流出去，對不回任何一份快照 #}
 {{ filter_bar(fields, values, errors, options, None if estimated else export_path,
-              amount_fields) }}
+              amount_fields,
+              period={'period': weekly_period, 'period_end': weekly_period_end}) }}
 {% include "data/_weekly_table.html" %}
 
 <p class="hint">

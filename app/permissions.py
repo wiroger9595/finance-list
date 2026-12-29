@@ -44,7 +44,6 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             "export.confirm",
             "export.void",
             "user.manage",
-            "weekly.generate",
         }
     ),
     OPERATOR: _VIEW
@@ -55,8 +54,6 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             "import.upload",
             "import.discard",
             "mapping.edit",
-            # 產生週表會寫快照、重算會改掉既有的金額 —— 不是唯讀，所以不在 _VIEW
-            "weekly.generate",
         }
     ),
     # 審核主管不上傳、不改設定 —— 他只負責按下那幾個不可逆的確認

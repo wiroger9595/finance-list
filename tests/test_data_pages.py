@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from urllib.parse import urlencode
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.models import (
     Contract, ImportBatch, SourceProfile, WeeklyPayout, WeeklyReport,
@@ -23,8 +23,8 @@ def download_contracts(client, **params):
     return client.post(f"/contracts/export?{query}", data=params, follow_redirects=False)
 
 
-# fixture 的三列橫跨兩份快照。不帶期間時畫面只停在最新那一份（12/19～12/25），
-# 所以要看全部的測試一律帶這一段
+# fixture 的三列橫跨兩份快照（12/12～12/18 與 12/19～12/25），而不帶期間時
+# 畫面停在本期 —— 跟 fixture 的日期無關。要看全部的測試一律帶這一段
 SPAN = {"period": "2026-12-12", "period_end": "2026-12-25"}
 PERIODS = f"/periods?period={SPAN['period']}&period_end={SPAN['period_end']}"
 
@@ -65,7 +65,7 @@ def data(session):
     session.add_all([a, b])
     session.flush()
 
-    # 兩份快照：12/19～12/25 是最新的那一份，沒帶期間時畫面預設就停在它
+    # 兩份快照。沒帶期間時畫面停在本期（見 SPAN），兩份都不會自己出現
     older = WeeklyReport(period_start=date(2026, 12, 12), period_end=date(2026, 12, 18),
                          rule_version="v1", generated_by="robert", line_count=2,
                          subtotal_twd=79_054_000_000)
@@ -117,6 +117,18 @@ def test_contracts_are_newest_first(client, user, data):
     login(client)
     body = client.get("/contracts").text
     assert body.index("22168") < body.index("22501")
+
+
+def test_contracts_page_has_no_date_box_that_does_not_filter(client, user, data):
+    """總表上的日期框一定要是會篩這張表的那一組。
+
+    原本頁首還放了週表的期間入口（送去 /periods 的另一張 form），於是畫面上
+    有兩組日期：排在最上面的那組按了表格不動。進週表走導覽列就夠了。
+    """
+    login(client)
+    body = client.get("/contracts").text
+    assert 'action="/periods"' not in body
+    assert 'name="trade_date.from"' in body
 
 
 def test_contracts_keyword_matches_account_or_name(client, user, data):
@@ -395,7 +407,7 @@ def test_export_is_cancelled_when_the_numbers_moved(client, user, data, session)
     login(client)
     client.get(f"/periods/export?{urlencode(SPAN)}&format=csv")
     response = client.post(
-        "/periods/export?format=csv",
+        f"/periods/export?{urlencode(SPAN)}&format=csv",
         data={"format": "csv", "amount_field": "subtotal",
               "expected_rows": 99, "expected_net": 0},
         follow_redirects=False,
@@ -633,7 +645,7 @@ def test_export_is_blocked_when_a_row_breaks_the_rules(client, user, data, sessi
 
 def test_export_says_so_when_the_chosen_field_is_all_empty(client, user, data):
     login(client)
-    response = client.get("/periods/export?format=csv&amount_field=entry_cost",
+    response = client.get(f"/periods/export?{urlencode(SPAN)}&format=csv&amount_field=entry_cost",
                           follow_redirects=False)
     assert response.status_code == 303
     assert "沒有任何金額可以匯出" in client.get(PERIODS).text
@@ -641,7 +653,7 @@ def test_export_says_so_when_the_chosen_field_is_all_empty(client, user, data):
 
 def test_unknown_amount_field_is_refused(client, user, data):
     login(client)
-    response = client.get("/periods/export?format=csv&amount_field=rm -rf",
+    response = client.get(f"/periods/export?{urlencode(SPAN)}&format=csv&amount_field=rm -rf",
                           follow_redirects=False)
     assert response.status_code == 303
     assert "不支援的金額欄位" in client.get(PERIODS).text
@@ -672,7 +684,9 @@ def test_unknown_export_format_is_refused(client, user, data):
 def test_pages_offer_both_export_buttons(client, user, data):
     login(client)
     for path in ("/contracts", "/periods"):
-        page = client.get(path).text
+        # 帶期間：不帶的話週表會停在本週，而 fixture 的快照不在那一週 ——
+        # 那時是試算狀態，匯出鈕本來就不該出現
+        page = client.get(path if path == "/contracts" else PERIODS).text
         assert "format=xlsx" in page and "format=csv" in page
 
 
@@ -887,59 +901,12 @@ def test_a_row_that_cannot_be_converted_blocks_the_whole_file(client, user, data
     assert "換不回美元" in client.get(PERIODS).text
 
 
-# ─── 篩選列的發放日區間（2026-12-29）──────────────────────────────────────
-
-def test_payout_date_narrows_inside_the_chosen_span(client, user, data):
-    """上面的期間決定看哪一段，篩選列的發放日再縮小 —— 只看 12/22 那一天。"""
-    login(client)
-    page = client.get(f"{PERIODS}&payout_date.from=2026-12-22").text
-    assert "22168" in page
-    assert "22501" not in page          # 它的發放日是 12-14
-
-
-def test_payout_date_range_includes_both_ends(client, user, data):
+def test_the_span_includes_both_ends(client, user, data):
     """起訖同一天要撈得到那一天 —— 區間含端點。"""
     login(client)
-    page = client.get(f"{PERIODS}&payout_date.from=2026-12-14"
-                      "&payout_date.to=2026-12-14").text
+    page = client.get("/periods?period=2026-12-14&period_end=2026-12-14").text
     assert "22501" in page              # 12-14 那兩列
-    assert page.count("22168") >= 1
-    # 12-22 那一列不在範圍內
-    assert "2026-12-22" not in page
-
-
-def test_payout_date_and_the_span_both_apply(client, user, data):
-    """兩個條件是 AND。期間只到 12/19 起，發放日往前拉也拉不回 12/14 那兩列。"""
-    login(client)
-    page = client.get("/periods?period=2026-12-19&period_end=2026-12-25"
-                      "&payout_date.from=2026-12-12").text
-    assert "22501" not in page
-
-
-def test_a_payout_date_outside_the_span_says_so(client, user, data):
-    """全部落在期間之外時結果是空的，而畫面不講原因就像壞掉。
-
-    table_filters 的開頭就寫了：沒生效一定要講出來，否則使用者會以為自己篩過了。
-    """
-    login(client)
-    page = client.get("/periods?period=2026-12-19&period_end=2026-12-25"
-                      "&payout_date.from=2026-12-01&payout_date.to=2026-12-05").text
-    assert "不在上面選的期間裡" in page
-
-
-def test_a_payout_date_inside_the_span_says_nothing(client, user, data):
-    login(client)
-    page = client.get(f"{PERIODS}&payout_date.from=2026-12-22").text
-    assert "不在上面選的期間裡" not in page
-
-
-def test_export_follows_the_payout_date_filter(client, user, data):
-    """畫面跟匯出要對得起來 —— 兩邊共用同一份查詢條件。"""
-    login(client)
-    body = download(client, format="csv", **{"payout_date.from": "2026-12-22"}).content
-    text = body.decode("utf-8-sig")
-    assert "22168" in text
-    assert "22501" not in text
+    assert "2026-12-22" not in page     # 12-22 那一列不在範圍內
 
 
 # ─── 匯出檔裡要寫得出是哪一次（2026-12-29）────────────────────────────────
@@ -1059,22 +1026,35 @@ def test_filters_work_on_an_estimate_too(client, user, payable):
     assert "22168" not in client.get(f"/periods?{ESTIMATE_SPAN}&q=22501").text
 
 
-def test_the_payout_date_filter_works_on_an_estimate(client, user, payable):
-    """剛加的發放日區間在試算狀態下也要有用 —— 兩條路徑同一份欄位定義。"""
+def test_narrowing_the_span_works_on_an_estimate_too(client, user, payable):
+    """試算狀態下換一段日期也要跟著變 —— 現算的那一段就是畫面上選的那一段。"""
     login(client)
     assert "22168" in client.get(
-        f"/periods?{ESTIMATE_SPAN}&payout_date.from=2027-01-22").text
+        "/periods?period=2027-01-22&period_end=2027-01-23").text
     assert "22168" not in client.get(
-        f"/periods?{ESTIMATE_SPAN}&payout_date.to=2027-01-18").text
+        "/periods?period=2027-01-17&period_end=2027-01-18").text
 
 
-def test_an_estimate_cannot_be_exported(client, user, payable):
-    """沒定案的數字不該變成檔案流出去。網址打得進來，所以伺服器那側也要擋。"""
+def test_exporting_an_estimate_finalises_it_first(client, user, payable, session):
+    """試算的期間按匯出 —— 先定案再產檔，一個動作。
+
+    這條原本是「試算不給匯出」。定案與匯出合併之後（2026-12-29），擋下來反而
+    是錯的：那會讓人卡在一個沒有按鈕可以解的狀態。
+    """
+    from app.models import WeeklyReport
+
     login(client)
+    # data fixture 本來就有兩份快照（別的期間），所以比增量不比總數
+    before = session.scalar(select(func.count()).select_from(WeeklyReport))
+
+    client.get(f"/periods/export?{ESTIMATE_SPAN}&format=csv")
     response = client.post(f"/periods/export?{ESTIMATE_SPAN}", data={"format": "csv"},
                            follow_redirects=False)
-    assert response.status_code == 303          # 導回去，不是給檔
-    assert "不能匯出" in client.get(f"/periods?{ESTIMATE_SPAN}").text
+
+    assert response.status_code == 200, "應該直接拿到檔案"
+    session.expire_all()
+    after = session.scalar(select(func.count()).select_from(WeeklyReport))
+    assert after == before + 1, "這一期要被定案成一份新的快照"
 
 
 def test_an_estimate_writes_nothing(client, user, payable, session):
@@ -1153,3 +1133,111 @@ def test_an_estimate_is_sorted_the_same_way(client, user, payable):
     dates = _dates_in_order(page)
     assert dates, "抓不到任何日期，選擇器壞了"
     assert dates == sorted(dates), f"試算列沒有依日期排序：{dates[:6]}"
+
+
+# ─── 預設期間跟著日曆走（2026-12-29）──────────────────────────────────────
+
+def test_the_default_period_is_the_current_week_not_the_last_snapshot(
+    client, user, data, monkeypatch
+):
+    """不帶期間時顯示**本期**，不是最近產生過的那一期。
+
+    舊行為是「最近產生過的那一期」，所以日曆往前走了它不動 —— 下禮拜打開還是
+    停在上次產生的期間，看的人會以為那就是最新的一期。
+    """
+    import app.routes.data as data_routes
+
+    # 2027-01-20 是週三，它所在的一期是 01-16（六）～01-22（五）
+    monkeypatch.setattr(data_routes, "utcnow",
+                        lambda: datetime(2027, 1, 20, 9, 0, tzinfo=timezone.utc))
+
+    login(client)
+    page = client.get("/periods").text
+    assert "2027-01-16" in page and "2027-01-22" in page
+    # fixture 裡最近產生過的是 12/19～12/25，不該再出現在日期框裡
+    assert 'value="2026-12-19"' not in page
+
+
+def test_the_default_period_moves_with_the_calendar(client, user, data, monkeypatch):
+    """隔一週再打開，預設就往前一期 —— 這是跟舊行為最大的差別。"""
+    import app.routes.data as data_routes
+
+    seen = []
+    for day, expected_start in [(date(2027, 1, 20), "2027-01-16"),
+                                (date(2027, 1, 27), "2027-01-23")]:
+        monkeypatch.setattr(
+            data_routes, "utcnow",
+            lambda day=day: datetime(day.year, day.month, day.day, 9, 0, tzinfo=timezone.utc),
+        )
+        login(client)
+        page = client.get("/periods").text
+        seen.append(expected_start in page)
+    assert all(seen), "預設期間沒有跟著日曆往前"
+
+
+def test_an_explicit_period_still_wins(client, user, data):
+    """網址帶了期間就照帶的用，預設不插手。"""
+    login(client)
+    page = client.get("/periods?period=2026-12-19&period_end=2026-12-25").text
+    assert 'value="2026-12-19"' in page
+
+
+# ─── 期間要跟著篩選列一起走（2026-12-29）────────────────────────────────────
+
+def test_clicking_the_export_button_exports_the_period_on_screen(client, user, data):
+    """照畫面上那顆按鈕的連結送出，匯到的要是畫面上那一段。
+
+    期間的輸入框在 _period_picker.html，那是跟篩選列不同的一張 form —— 沒把
+    期間塞進篩選列的話，連結只剩 `?format=csv`，按下去就照預設（本期）去算：
+    輕則被「還沒產生過快照」擋下來，等本期也有了快照就會匯出另一週的列並蓋上
+    匯出章 —— 而那是要上傳 CRM 的錢。
+    """
+    import html as html_lib
+    import re
+
+    login(client)
+    page = client.get("/periods?period=2026-12-19&period_end=2026-12-25").text
+    href = html_lib.unescape(
+        re.search(r'href="(/periods/export[^"]*format=csv)"', page).group(1)
+    )
+    assert "period=2026-12-19" in href and "period_end=2026-12-25" in href
+
+    query = href.split("?", 1)[1]
+    client.get(f"/periods/export?{query}")
+    got = client.post(f"/periods/export?{query}", data={"format": "csv"},
+                      follow_redirects=False)
+    assert got.status_code == 200, "被擋掉了 —— 連結帶的不是畫面上那一段"
+    body = got.content.decode("utf-8-sig")
+    # 12/19～12/25 那一份快照只有 22168 這張合約
+    assert "22168" in body and "22501" not in body
+
+
+def test_the_partial_carries_the_period_heading_too(client, user, data):
+    """即時重畫換掉的那一塊要包含「這是哪一段」。
+
+    期間變成篩選列的控制項之後，改日期走的是即時重畫（只換 partial 回傳的
+    東西）。標題與「出自 N 份快照」留在整頁模板的話，表格換成新的一段了，
+    上面還寫著舊的那一段 —— 而那兩個數字正是用來核對自己在看哪一段的。
+    """
+    login(client)
+    html = client.get("/periods?period=2026-12-12&period_end=2026-12-18&partial=1").text
+    assert "<nav>" not in html, "partial 不該是整頁"
+    assert "2026-12-12 ～ 2026-12-18" in html
+    assert "份快照" in html
+
+
+def test_the_period_is_the_only_date_control_on_the_weekly_page(client, user, data):
+    """週表上的日期只剩一組，而且就在篩選列裡。
+
+    原本上面是期間（另一張 form，按「看這一段」才送出），下面篩選列又有一個
+    「發放日」區間 —— 兩個問的是同一件事。合併成一個之後，選完就即時重畫，
+    不必再按按鈕。
+    """
+    login(client)
+    body = client.get("/periods?period=2026-12-19&period_end=2026-12-25").text
+    assert 'action="/periods"' not in body, "期間那張 form 要收進篩選列"
+    assert 'name="payout_date.from"' not in body, "發放日區間要跟期間合併掉"
+    assert 'type="date" name="period" value="2026-12-19"' in body
+    assert 'type="date" name="period_end" value="2026-12-25"' in body
+
+

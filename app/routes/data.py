@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from typing import Annotated
 from urllib.parse import urlencode
 
@@ -22,10 +22,11 @@ from sqlalchemy.orm import joinedload
 
 from app import crm, exports, weekly, weekly_reports
 from app import periods as period_rules
+from app.audit import record_action
 from app.auth import DbSession, require_perm
 from app.exporting import to_csv, to_xlsx
 from app.money import format_usd
-from app.models import Contract, User, WeeklyPayout
+from app.models import Contract, User, WeeklyPayout, utcnow
 from app.table_filters import FilterField, apply_filters, filter_rows, parse_values
 from app.web import flash, render
 
@@ -80,14 +81,11 @@ _SHARED_FILTERS = [
 
 CONTRACT_FILTERS = _SHARED_FILTERS + [EXPORTED_FILTER]
 
-# 系統從總表算出來的那張表。沒有「期間」這個下拉 —— 期間由頁面上方的起訖
-# 日期決定，再放一個就是兩個控制項搶同一件事。
+# 系統從總表算出來的那張表。這裡沒有「發放日」這個欄位 —— 發放日的區間就是
+# 期間本身（period/period_end，由 filter_bar 直接畫出來），兩個都放就是兩個
+# 控制項搶同一件事（使用者決定，2026-12-29）。
 # 選「尚未匯出」之後再匯出，出過的那些就自動不會再出現在檔裡
-WEEKLY_FILTERS = [
-    # 排在最前面：週表最常用的日期是發放日，不是合約什麼時候進場的。
-    # 上面那兩個日期決定「看哪一段」，這一個在那一段裡再縮小（例如只看三天）。
-    FilterField("payout_date", "發放日", "date_range", ("payout_date",)),
-] + _SHARED_FILTERS + [
+WEEKLY_FILTERS = _SHARED_FILTERS + [
     FilterField("bonus", "紅利(NT$)", "money_range", ("bonus",)),
     FilterField("subtotal", "小計(NT$)", "money_range", ("subtotal",)),
     FilterField("mt_debit", "MT扣帳(US$)", "money_range", ("mt_debit",)),
@@ -194,13 +192,16 @@ def _chosen_period(session, raw) -> tuple[date, date]:
 
     起訖兩個都由網址帶，兩個都照填的用 —— 預設的一期是週六～週五，但補算、
     對帳時會想看跨兩週或只看三天，固定成七天就只能回去改網址。
-    只填起日就自動補成七天；兩個都沒填時，看最近產生過的那一期，一期都還沒
-    產生就停在本期，讓「產生週表…」按下去就有東西可算。
+    只填起日就自動補成七天；**兩個都沒填時一律是本期**（今天所在的週六～週五）。
+
+    一度改成「最近產生過的那一期」，但那個預設不會跟著日曆走 —— 下禮拜打開
+    還是停在上次產生的期間，看的人會以為那就是最新的一期。沒快照就顯示試算，
+    按「產生週表…」才定案，所以停在本期不會看到空白。
+    （使用者決定，2026-12-29）
     """
     start = _as_date(raw.get("period"))
     if start is None:
-        done = weekly_reports.periods(session)
-        return done[0] if done else period_rules.week_period(datetime.now(timezone.utc))
+        return period_rules.week_period(utcnow())
 
     end = _as_date(raw.get("period_end"))
     # 迄日早於起日等於沒填 —— 擋住會讓人卡在改日期的中途改不動
@@ -226,6 +227,10 @@ class _Estimate:
     contract: Contract
     section: str
     payout_date: date
+    # 這一列屬於哪一期。CRM 的 note 欄會用到，而且快照上本來就有這兩欄 ——
+    # 少了它們，試算的列在下游會長得跟快照的列不一樣
+    period_start: date
+    period_end: date
     bonus: int | None
     bonus_3pct: int | None
     bonus_3pct_third: int | None
@@ -269,6 +274,8 @@ def _estimate_rows(session, period_start: date, period_end: date) -> list[_Estim
         _Estimate(
             id=None,
             contract=contracts[line.key],
+            period_start=period_start,
+            period_end=period_end,
             section=line.section,
             payout_date=line.payout_date,
             bonus=line.bonus,
@@ -285,37 +292,17 @@ def _estimate_rows(session, period_start: date, period_end: date) -> list[_Estim
     ]
 
 
-def _payout_date_outside(values, period_start: date, period_end: date) -> dict[str, str]:
-    """發放日區間整個落在期間之外時的提示。
-
-    兩個條件是 AND，所以這種組合必然是空的 —— 而空白畫面不講原因就像壞掉。
-    table_filters 的開頭已經立了這條規矩：沒生效一定要講出來，否則使用者會
-    以為自己篩過了。
-
-    只在「完全沒有交集」時講。部分重疊是正常用法（在這一段裡只看三天），
-    那種情況出現警告只會變成每次都要忽略的雜訊。
-    """
-    low, high = values.get("payout_date.from"), values.get("payout_date.to")
-    hint = f"這個範圍不在上面選的期間裡（{period_start} ～ {period_end}）"
-    if low is not None and low > period_end:
-        return {"payout_date.from": hint}
-    if high is not None and high < period_start:
-        return {"payout_date.to": hint}
-    return {}
-
-
 def _weekly_query(raw, period_start: date, period_end: date, amount_field: str):
     """發放日落在起訖之間的快照列，加上篩選列的條件。
 
-    按發放日而不是按快照的 period_start 篩：畫面上那兩個日期問的是「這段期間
-    要發哪些錢」，而一段期間可能橫跨好幾份快照（補算舊的那幾期就是這樣）。
+    按發放日而不是按快照的 period_start 篩：篩選列第一個那組日期問的是「這段
+    期間要發哪些錢」，而一段期間可能橫跨好幾份快照（補算舊的那幾期就是這樣）。
     照 period_start 比對的話，選 12/01～12/31 會因為沒有一份快照剛好從 12/01
     開始而整張表空白 —— 日期選得到卻篩不出東西，比選不到更難理解。
 
     列表、匯出與即時篩選共用同一份條件，不會有「畫面跟匯出對不起來」。
     """
     values, errors = parse_values(WEEKLY_FILTERS, raw)
-    errors.update(_payout_date_outside(values, period_start, period_end))
     stmt = (
         select(WeeklyPayout)
         .join(Contract, WeeklyPayout.contract_id == Contract.id)
@@ -652,7 +639,52 @@ def _report_problems(request: Request, problems: list) -> None:
         flash(request, f"另有 {len(problems) - len(shown)} 列有同類問題，未全部列出。", "error")
 
 
-def _prepare(request: Request, session, *, format: str, amount_field: str):
+def _today() -> date:
+    """今天（台北）。包一層是為了測試換得掉 —— period_rules.today 直接讀時鐘。"""
+    return period_rules.today()
+
+
+def _finalise(session, period_start: date, period_end: date, *, actor: str,
+              recompute: bool = False):
+    """這一期還沒定案就定案它。已經有快照就原封不動回來。
+
+    匯出與定案合併成一個動作（使用者決定，2026-12-29）—— 原本「先產生、再匯出」
+    是兩顆按鈕做一件事。**已有的快照預設絕不覆寫**：那是已經發出去的錢，重算
+    會把它洗掉，而錢可能已經上傳 CRM 了。
+
+    recompute=True 才覆寫，而且只來自確認頁上那個要人親手勾的框 —— Eda 寄了
+    更正版之後，這一期才有辦法刷新。覆寫是更新同一批 WeeklyPayout（見
+    weekly_reports.save），但會留下第二份 WeeklyReport：誰在什麼時候重算的，
+    之後對帳要查得到。
+    """
+    existing = weekly_reports.latest(session, period_start)
+    if existing is not None and not recompute:
+        return existing
+    report = weekly.generate(
+        weekly_reports.source_rows(session),
+        period_start=period_start, period_end=period_end,
+    )
+    if not report.lines:
+        return None
+    collision = weekly_reports.collisions(
+        session, period_start=period_start, period_end=period_end
+    )
+    record = weekly_reports.save(session, report, actor=actor, collision=collision)
+    record_action(
+        session,
+        actor=actor,
+        action="weekly.generate",
+        object_type="weekly_report",
+        object_id=f"{period_start}~{period_end}",
+        detail={"rule_version": report.rule_version, "lines": len(report.lines),
+                "blocked": len(report.blocked), "via": "export",
+                "recomputed": bool(recompute)},
+    )
+    return record
+
+
+def _prepare(request: Request, session, *, format: str, amount_field: str,
+             finalise: str | None = None, recompute: bool = False):
     """查資料、組出 CRM 列、驗證。預覽與實際下載共用同一份，不會對不起來。
 
     純讀取，不寫任何東西 —— 寫 export_record 與蓋章只發生在使用者按下確認
@@ -669,16 +701,29 @@ def _prepare(request: Request, session, *, format: str, amount_field: str):
     chosen, chosen_end = _chosen_period(session, request.query_params)
     stmt, _ = _weekly_query(request.query_params, chosen, chosen_end, amount_field)
     rows = session.scalars(stmt.limit(EXPORT_LIMIT)).all()
-    if not rows and _estimate_rows(session, chosen, chosen_end):
-        # 畫面上那一段是試算，匯出按鈕已經拿掉了 —— 但網址打得進來，所以這裡
-        # 也要擋。沒定案的數字變成檔案流出去，之後對不回任何一份快照。
-        flash(
-            request,
-            f"{chosen} ～ {chosen_end} 還沒有產生過快照，畫面上是試算結果，不能匯出。"
-            "請先用「產生週表…」定案。",
-            "error",
-        )
-        raise _Rejected
+    if rows and finalise and recompute:
+        # 勾了「用最新的總表重算」才會走到這裡：覆寫快照，然後重撈 ——
+        # 要匯出的是重算後的數字
+        _finalise(session, chosen, chosen_end, actor=finalise, recompute=True)
+        session.flush()
+        rows = session.scalars(
+            _weekly_query(request.query_params, chosen, chosen_end, amount_field)[0]
+            .limit(EXPORT_LIMIT)
+        ).all()
+    if not rows:
+        if finalise and _finalise(session, chosen, chosen_end, actor=finalise):
+            # 按下確認那一刻才定案，然後重撈 —— 要匯出的是剛寫進去的那份快照
+            session.flush()
+            rows = session.scalars(
+                _weekly_query(request.query_params, chosen, chosen_end, amount_field)[0]
+                .limit(EXPORT_LIMIT)
+            ).all()
+        elif finalise is None:
+            # 預覽：這一期還沒定案，拿試算的列給人看。**不寫任何東西** ——
+            # 確認頁看到的筆數與金額，就是按下確認之後會定案並匯出的那一批。
+            values, _ = parse_values(WEEKLY_FILTERS, request.query_params)
+            rows = filter_rows(_estimate_rows(session, chosen, chosen_end),
+                               WEEKLY_FILTERS, values)[:EXPORT_LIMIT]
 
     # 金額是空的或 0 就不是一筆出入金，不該產生一列 amount=0 再讓驗證去擋它。
     # 來源列要留著：匯出成功後要回頭在每一列蓋上「出現在哪一份檔」。
@@ -753,6 +798,21 @@ async def preview_export(
     )
     already = [(row, seen[row.id]) for row in exported if row.id in seen]
     label = crm.AMOUNT_FIELDS[amount_field]
+    # 定案與匯出合併之後，原本產生頁那三個警告要搬來這裡 —— 按下確認就會定案，
+    # 而定案不可逆（快照是已發放的錢的憑據）。少掉任何一個，人就是在不知情的
+    # 狀況下按下去。已經定案過的期間不會再動快照，那時這三段都不算。
+    chosen, chosen_end = _chosen_period(session, request.query_params)
+    finalised = weekly_reports.latest(session, chosen) is not None
+    report = weekly.generate(
+        weekly_reports.source_rows(session),
+        period_start=chosen, period_end=chosen_end,
+    )
+    # 已經定案過的期間：拿現算的結果跟快照比，有差就讓人選要不要重算。
+    # 沒有這個出口的話，Eda 寄來更正版之後這一期永遠凍在舊數字。
+    changes = weekly_reports.changes(
+        session, report,
+        exported_ids=weekly_reports.exported_payout_ids(session, chosen),
+    ) if finalised else []
     return render(
         request,
         "data/export_preview.html",
@@ -789,6 +849,21 @@ async def preview_export(
                 for row, (code, file_name) in already[:20]
             ],
             "already_count": len(already),
+            "finalised": finalised,
+            "today": _today(),
+            "period_start": chosen,
+            "period_end": chosen_end,
+            # 還沒定案、而且這一期還沒走完 —— 按下去會把進行中的一期凍起來
+            "unfinished": not finalised and _today() <= chosen_end,
+            # 還沒定案時才列「擋住不發」—— 已定案的那份快照裡本來就沒有它們
+            "blocked": [] if finalised else report.blocked[:20],
+            "blocked_count": 0 if finalised else len(report.blocked),
+            "changes": changes[:20],
+            "changes_count": len(changes),
+            "risky_count": sum(1 for c in changes if c.exported),
+            "collision": None if finalised else weekly_reports.collisions(
+                session, period_start=chosen, period_end=chosen_end
+            ),
             "truncated": truncated,
             "export_limit": EXPORT_LIMIT,
             "already_warning": "這些錢已經出現在下面那些匯出裡。如果那些檔已經上傳 CRM，"
@@ -807,12 +882,18 @@ async def export_periods(
     amount_field: Annotated[str, Form()] = crm.DEFAULT_AMOUNT_FIELD,
     expected_rows: Annotated[int | None, Form()] = None,
     expected_net: Annotated[int | None, Form()] = None,
+    recompute: Annotated[str | None, Form()] = None,
 ):
-    """真的產檔：登記匯出紀錄、在來源列蓋章、把檔案送出去。"""
+    """真的產檔：定案這一期（還沒定案的話）、登記匯出紀錄、蓋章、送出檔案。
+
+    定案與匯出是同一個動作（使用者決定，2026-12-29）—— 原本拆成「產生週表」
+    與「匯出」兩顆按鈕，但那是兩步做一件事。
+    """
     amount_field = amount_field or crm.DEFAULT_AMOUNT_FIELD
     try:
         exported, movements, problems, truncated = _prepare(
-            request, session, format=format, amount_field=amount_field
+            request, session, format=format, amount_field=amount_field,
+            finalise=user.username, recompute=bool(recompute),
         )
     except _Rejected:
         return _back(request, "/periods")
