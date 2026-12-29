@@ -5,12 +5,14 @@ from app.contracts import (
     RowStatus,
     classify_rows,
     contract_key,
+    LOTS_FIELDS,
 )
 
 
 def _row(n, account="22168", trade_date="2026-12-21", **over):
     values = {"buy_account": account, "trade_date": trade_date, "sell_account": "22169",
-              "client_name": "素", "amount_usd": 100, "bonus_day": "出金", "fx_rate": "32.19"}
+              "client_name": "素", "amount_usd": 100, "fx_rate": "32.19",
+              "bonus_day_of_month": None, "bonus_status": "出金"}
     values.update(over)
     return n, values
 
@@ -63,3 +65,34 @@ def test_leading_zero_accounts_are_different_contracts():
     assert contract_key({"buy_account": "022168", "trade_date": "2026-12-21"}) != contract_key(
         {"buy_account": "22168", "trade_date": "2026-12-21"}
     )
+
+
+# ─── 總表欄位擴充（spec 2026-12-28 §1／§2）────────────────────────────────
+
+def test_override_fields_are_never_compared():
+    """人工指定的匯率與係數不能進比對清單。
+
+    進去的話下一次重匯會把它們一起「寫回」成 None —— 總表列 86 的 33.1 靜悄悄
+    消失，報表數字變了也沒有人會知道。這是 spec §2 點名的坑。
+    """
+    assert [f for f in CONTRACT_COMPARE_FIELDS if f.startswith("override_")] == []
+
+
+def test_imported_columns_are_all_compared():
+    """Eda 改哪一欄都要看得出來，所以從檔案讀進來的欄位全部都要比對。"""
+    assert set(CONTRACT_COMPARE_FIELDS) == {
+        "sell_account", "client_name", "amount_usd", "fx_rate",
+        "bonus_day_of_month", "bonus_status", "rate_coefficient", "bonus_days",
+        "receipt_note",
+        "bonus", "bonus_3pct", "bonus_3pct_third", "entry_cost", "subtotal", "amount_twd",
+        "doc_no", "remark",
+    }
+
+
+def test_lots_fields_are_separate_from_contract_fields():
+    """手數／複利是另一張表，兩份清單不能有交集。"""
+    assert set(LOTS_FIELDS).isdisjoint(CONTRACT_COMPARE_FIELDS)
+    assert set(LOTS_FIELDS) == {
+        "system_date", "lots", "lot_days", "lots_subtotal",
+        "compound_date", "compound_monthly", "compound_days", "compound_lots_subtotal",
+    }

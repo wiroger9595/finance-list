@@ -1,9 +1,13 @@
 {% extends "base.html" %}
 {% from "data/_filters.html" import filter_bar %}
+{% from "data/_period_picker.html" import period_picker %}
 {% block title %}總表 · Finance List{% endblock %}
 {% block content %}
 <h1>總表</h1>
 <p class="hint">已經收進來的全部合約。一張合約的身分是「買入帳號 + 進場日期」，同一個帳號可以有多張。</p>
+
+{# 週表是從這張表算出來的 —— 入口放在這裡，不用先切到週表再回頭找期間 #}
+{{ period_picker(None, None, user, '看這一段的週表') }}
 
 {{ filter_bar(fields, values, errors, options, export_path) }}
 {% include "data/_contracts_table.html" %}

@@ -91,3 +91,13 @@ def format_usd(micros: int, places: int = 2) -> str:
     """
     quant = Decimal(1).scaleb(-places)
     return str(from_micros(micros).quantize(quant))
+
+
+def format_twd(micros: int) -> str:
+    """台幣一律整數元。
+
+    週報表的紅利欄在來源檔裡就是整數（公式外面包著 ROUND），印出小數點只會
+    讓人以為那是沒對齊的尾差。與 format_usd 分開命名，是因為同一張週表裡
+    紅利是台幣、MT 扣帳是美元 —— 用錯 filter 會在畫面上變成另一種幣別。
+    """
+    return format_usd(micros, places=0)

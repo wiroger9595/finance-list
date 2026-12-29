@@ -19,7 +19,8 @@ def reviewer(make_user):
 def commit_batch(client, batch_id, *, follow_redirects=False, **data):
     """換成審核者登入、按下確認，再換回上傳者。
 
-    直接用上傳者的身分 POST 會被權責分離擋掉 —— 那正是它存在的意義。
+    走的是權責分離那條正常路徑（上傳者 ≠ 確認者）。系統管理自己確認自己那條
+    在 test_admin_commits_their_own_batch_without_a_second_person。
     """
     client.post("/logout")
     login(client, username="wendy")
@@ -168,6 +169,21 @@ def test_full_flow_from_mapping_to_committed_import(client, user, session, revie
     batch_id = int(batch_url.rsplit("/", 1)[1])
     committed = commit_batch(client, batch_id, follow_redirects=True)
     assert "已匯入" in committed.text
+    assert session.get(ImportBatch, batch_id).status == "committed"
+
+
+def test_admin_commits_their_own_batch_without_a_second_person(client, user, session):
+    """一人公司的常態路徑：上傳的系統管理自己按確認。
+
+    刻意不帶 reviewer fixture —— 這條路徑存在的意義就是沒有第二個人。
+    """
+    login(client)
+    setup_profile(client)
+    batch_url = upload(client).headers["location"]
+    batch_id = int(batch_url.rsplit("/", 1)[1])
+
+    response = client.post(f"/imports/{batch_id}/commit", follow_redirects=True)
+    assert "已匯入" in response.text
     assert session.get(ImportBatch, batch_id).status == "committed"
 
 

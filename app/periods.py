@@ -18,6 +18,17 @@ _PERIOD_START_WEEKDAY = 5
 _SHEET_NAME_RE = re.compile(r"^(\d{8})-(\d{8})$")
 
 
+def period_of(day: date) -> tuple[date, date]:
+    """`day` 所在那一期的（起日, 迄日）。
+
+    給哪一天都行 —— 畫面上的日期輸入框讓人挑的是「進場日期」或「週表上的某一天」，
+    不是期間的起日；要求對方自己回想那一週是幾號開始的，等於逼人翻月曆。
+    """
+    days_since_start = (day.weekday() - _PERIOD_START_WEEKDAY) % 7
+    start = day - timedelta(days=days_since_start)
+    return start, start + timedelta(days=6)
+
+
 def week_period(at: datetime) -> tuple[date, date]:
     """`at` 所在那一期的（起日, 迄日）。
 
@@ -28,10 +39,7 @@ def week_period(at: datetime) -> tuple[date, date]:
         # naive 會被 astimezone 當成系統本地時間，在台北的機器上與 UTC 差 8
         # 小時 —— 剛好夠把週六凌晨的批次推回上一期，而且不會報錯
         raise ValueError(f"week_period 需要帶時區的 datetime，收到 naive 的 {at!r}")
-    local = at.astimezone(ZoneInfo(get_settings().display_timezone)).date()
-    days_since_start = (local.weekday() - _PERIOD_START_WEEKDAY) % 7
-    start = local - timedelta(days=days_since_start)
-    return start, start + timedelta(days=6)
+    return period_of(at.astimezone(ZoneInfo(get_settings().display_timezone)).date())
 
 
 def parse_period_from_sheet_name(name: str) -> tuple[date, date] | None:
@@ -45,3 +53,4 @@ def parse_period_from_sheet_name(name: str) -> tuple[date, date] | None:
     except ValueError:
         return None
     return start, end
+

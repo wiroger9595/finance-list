@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}產生週表 · Finance List{% endblock %}
+{% block content %}
+<h1>產生週表</h1>
+<p class="hint">{{ period_start }} ～ {{ period_end }}　規則版本 {{ report.rule_version }}</p>
+
+{# 已匯出又要被改掉的列放在最上面。那筆錢可能已經上傳 CRM，快照悄悄換成新
+   數字之後就再也對不回去 —— 這是這一頁唯一真正危險的事 #}
+{% if risky %}
+<div class="warn-box">
+  <h2>有 {{ risky | length }} 列已經匯出過，而且金額會被改掉</h2>
+  <p>這些錢可能已經上傳 CRM。按下產生之後，快照會換成新的數字，對帳時就看不出原本發的是多少。</p>
+  <table>
+    <thead><tr><th>買入帳號</th><th>欄位</th><th class="num">原本</th><th class="num">改成</th></tr></thead>
+    <tbody>
+    {% for change in risky[:20] %}
+    <tr>
+      <td>{{ change.payout.contract.buy_account }}</td>
+      <td>{{ change.field }}</td>
+      <td class="num">{{ (change.before or 0) | twd }}</td>
+      <td class="num">{{ (change.after or 0) | twd }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<table class="summary">
+  <tr><th>期間</th><td>{{ period_start }} ～ {{ period_end }}</td></tr>
+  <tr><th>會產生</th><td>{{ report.lines | length }} 列</td></tr>
+  <tr><th>小計合計</th><td>NT$ {{ subtotal | twd }}</td></tr>
+  <tr><th>擋住不發</th><td>{{ report.blocked | length }} 列</td></tr>
+  <tr><th>這一期先前</th><td>
+    {% if existing %}已於 {{ existing.generated_at | dt }} 由 {{ existing.generated_by }} 產生過（{{ existing.line_count }} 列）{% else %}還沒產生過{% endif %}
+  </td></tr>
+  <tr><th>金額會變動</th><td>{{ changes | length }} 列{% if risky %}，其中 {{ risky | length }} 列已匯出{% endif %}</td></tr>
+</table>
+
+{% if collision.merged_rows %}
+<div class="warn-box">
+  <h2>總表有 {{ collision.merged_rows }} 列因為撞號被合併</h2>
+  <p>
+    「買入帳號＋進場日」在總表裡不唯一，撞號的那幾列是<strong>不同的錢</strong>（同一個帳號同一天簽的不同金額合約），
+    匯入時只留得下一列。所以這一期算出來的金額是<strong>不完整</strong>的。
+    {% if collision.shortfall_twd %}照原始檔全部的列算，這一期應該多發 <strong>NT$ {{ collision.shortfall_twd | twd }}</strong>。{% endif %}
+  </p>
+  <p class="hint">已請 Eda 在總表加一欄不重複的列編號（docs/eda-問題清單.md A0）。在那之前這份報表不能當成「全部」看待。</p>
+  <ul>{% for group in collision.groups %}<li>{{ group }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+
+{% if blocked %}
+<h2>擋住不發的列</h2>
+<p class="hint">算不出來就不發 —— 發 0 元跟「這筆有問題」在報表上長得一樣，而後者需要人去看。</p>
+<table>
+  <thead><tr><th>合約編號</th><th>區塊</th><th>發放日</th><th>原因</th></tr></thead>
+  <tbody>
+  {% for item in blocked %}
+  <tr><td class="mono">{{ item.key }}</td><td>{{ item.section }}</td><td>{{ item.payout_date }}</td><td>{{ item.reason }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<form method="post" action="/periods/generate" class="confirm">
+  <input type="hidden" name="period" value="{{ period_start }}">
+  {# 迄日一起送：確認頁看到的區間就是會寫進快照的那一段 #}
+  <input type="hidden" name="period_end" value="{{ period_end }}">
+  <input type="hidden" name="expected_lines" value="{{ report.lines | length }}">
+  <button type="submit">確認產生</button>
+  <a href="/periods?period={{ period_start }}&amp;period_end={{ period_end }}">取消</a>
+</form>
+{% endblock %}

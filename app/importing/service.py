@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.audit import record_action
 from app.errors import is_unique_violation
+from app.permissions import can_self_commit
 from app.importing.mapper import (
     MappingRule,
     build_snapshot,
@@ -56,6 +57,11 @@ PREVIEW_DISPLAY_LIMIT = 500
 # 每個 INSERT statement 塞幾列。500 列 × 5 欄 = 2500 個綁定參數，離 SQLite 的
 # 上限還很遠，而且五千列只要十次往返。
 INSERT_CHUNK = 500
+
+
+# 已匯入但被作廢。uq_import_sha_committed 只認 'committed'，所以改成這個值
+# 就釋放了「同檔案同格式只能匯入一次」的名額
+VOIDED = "voided"
 
 
 class ImportRejected(Exception):
@@ -369,9 +375,14 @@ def commit_import(
     *,
     actor: str,
     accept_errors: bool,
+    actor_role: str | None = None,
     overwrite_keys: set[tuple[str, str]] | None = None,
 ) -> ImportBatch:
-    """把 parsed 批次收進正式資料。"""
+    """把 parsed 批次收進正式資料。
+
+    actor_role 預設 None —— 沒帶角色進來的呼叫端一律照權責分離擋，新增的
+    呼叫點忘了傳不會安靜地少一道閘門。
+    """
     batch = session.get(ImportBatch, batch_id)
     if batch is None:
         raise ImportRejected(f"找不到批次 #{batch_id}。")
@@ -385,9 +396,10 @@ def commit_import(
         raise ImportRejected(f"批次 #{batch_id} 還不能匯入。")
 
     # 權責分離：一個人從頭到尾把錯的數字推進正式資料，這是唯一的閘門。
-    # 系統管理也擋 —— 擋的是流程不是信任。丟棄（discard_import）不擋，
-    # 那只是丟掉還沒入帳的解析結果，沒有重複入帳的風險
-    if batch.uploaded_by == actor:
+    # 系統管理豁免（見 permissions.can_self_commit）—— 他能自己開帳號改角色，
+    # 閘門對他本來就只是形式。丟棄（discard_import）不擋，那只是丟掉還沒入帳
+    # 的解析結果，沒有重複入帳的風險
+    if batch.uploaded_by == actor and not can_self_commit(actor_role):
         raise ImportRejected(
             f"批次 #{batch_id} 是你自己上傳的，要由另一個人確認匯入。"
             "系統上目前只有你一個人的話，先到「帳號管理」開一個有「確認匯入」"
@@ -503,3 +515,53 @@ def discard_import(session: Session, batch_id: int, *, actor: str) -> None:
     )
     session.delete(batch)
     session.commit()
+
+
+def void_import(session: Session, batch_id: int, *, actor: str, reason: str) -> ImportBatch:
+    """作廢一批已匯入：釋放「同檔案同格式只能匯入一次」佔住的名額。
+
+    用途是「這批的欄位對照是錯的，要用修好的對照重匯一次」。擋重複的是
+    uq_import_sha_committed 這道 partial unique index，條件是 status =
+    'committed' —— 改成 'voided' 名額就回來了，不必刪批次。
+
+    **不回滾資料。** 合約是跨批次累積的，哪一欄是哪一批寫的沒有記錄，假裝
+    回滾得了比不回滾危險；而且 349 列合約的 first_seen_batch_id 指著這批，
+    刪掉就是把歷史弄斷。重匯時由 writing 的既有邏輯覆蓋同一張合約，人工指定
+    的 override_* 三欄不在覆蓋範圍內（見 contracts.CONTRACT_COMPARE_FIELDS）。
+
+    與 discard_import 的分工：還沒確認的用丟棄（整批刪掉），已匯入的用作廢
+    （留著，只改狀態）。
+    """
+    reason = reason.strip()
+    if not reason:
+        raise ImportRejected("請寫下作廢原因 —— 事後要回答「為什麼作廢」只剩這裡。")
+
+    batch = session.get(ImportBatch, batch_id)
+    if batch is None:
+        raise ImportRejected(f"找不到批次 #{batch_id}。")
+    if batch.status == VOIDED:
+        raise ImportRejected(f"批次 #{batch_id} 已經由 {batch.voided_by} 作廢過了。")
+    if batch.status != "committed":
+        raise ImportRejected(
+            f"批次 #{batch_id} 還沒匯入，不用作廢 —— 直接丟棄就好。"
+        )
+
+    batch.status = VOIDED
+    batch.voided_at = utcnow()
+    batch.voided_by = actor
+    batch.void_reason = reason
+    record_action(
+        session,
+        actor=actor,
+        action="import.voided",
+        object_type="import_batch",
+        object_id=str(batch_id),
+        detail={
+            "filename": batch.filename,
+            "sha256": batch.file_sha256,
+            "profile_code": batch.profile_code,
+            "ok_rows": batch.ok_rows,
+            "reason": reason,
+        },
+    )
+    return batch

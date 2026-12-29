@@ -40,9 +40,11 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             "import.discard",
             "mapping.edit",
             "import.commit",
+            "import.void",
             "export.confirm",
             "export.void",
             "user.manage",
+            "weekly.generate",
         }
     ),
     OPERATOR: _VIEW
@@ -53,15 +55,20 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             "import.upload",
             "import.discard",
             "mapping.edit",
+            # 產生週表會寫快照、重算會改掉既有的金額 —— 不是唯讀，所以不在 _VIEW
+            "weekly.generate",
         }
     ),
-    # 審核主管不上傳、不改設定 —— 他只負責按下那兩個不可逆的確認
+    # 審核主管不上傳、不改設定 —— 他只負責按下那幾個不可逆的確認
     REVIEWER: _VIEW
     | frozenset(
         {
             "mapping.view",
             "export.run",
             "import.commit",
+            # 作廢已匯入的批次跟確認匯入是同一類：不可逆、而且會讓同一個檔能
+            # 重匯覆蓋現有資料，所以歸審核主管，不給財務操作
+            "import.void",
             "export.confirm",
             "export.void",
         }
@@ -81,3 +88,16 @@ def has_perm(role: str, perm: str) -> bool:
     乾淨），結果要是「什麼都不能做」，不是 KeyError 爆 500，更不是放行。
     """
     return perm in ROLE_PERMS.get(role, frozenset())
+
+
+def can_self_commit(role: str | None) -> bool:
+    """這個角色能不能確認自己上傳的批次（繞過權責分離）？
+
+    只有系統管理可以。他本來就能開帳號、改密碼、改角色，想繞永遠繞得過去 ——
+    逼他為此多開一個帳號只是把同一個人換件衣服再按一次，不是真的第二雙眼睛。
+    其他角色繞不過去，所以閘門對他們是真的。
+
+    角色不明（None、或 DB 裡留著已刪除的角色字串）時回 False：這道閘門的
+    失敗方向必須是「擋住」。
+    """
+    return role == ADMIN

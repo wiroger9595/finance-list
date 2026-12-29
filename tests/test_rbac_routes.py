@@ -95,10 +95,11 @@ def test_every_route_declares_a_permission():
 
 def test_the_guarded_route_count_matches_the_spec():
     # spec §1 的 19 個既有端點，加上帳號管理自己的 5 個，再加上匯入的欄位
-    # 對照閘門兩個（GET/POST /imports/{batch_id}/mapping）。多了少了都該有人
-    # 看一眼，不是默默通過
+    # 對照閘門兩個（GET/POST /imports/{batch_id}/mapping），再加上週報表產生器
+    # 兩個（GET/POST /periods/generate），再加上作廢已匯入批次一個
+    # （POST /imports/{batch_id}/void）。多了少了都該有人看一眼，不是默默通過
     routes = _guarded_routes()
-    assert len(routes) == 28
+    assert len(routes) == 31
     assert len([r for r in routes if r[1].startswith("/users")]) == 6
 
 
@@ -187,16 +188,31 @@ def _staged_batch(session, uploaded_by):
     return batch
 
 
-def test_admin_sees_why_they_cannot_commit_their_own_batch(client, session, make_user):
-    """有審核權的人看自己上傳的批次，要被告知原因 —— 不是把按鈕默默拿掉。"""
+def test_admin_can_commit_their_own_batch(client, session, make_user):
+    """系統管理不受權責分離限制。
+
+    按鈕要在，但旁邊一定要寫明這批沒有第二個人看過 —— 少了那句，自審和
+    正常審核在畫面上長得一模一樣。
+    """
     make_user("adam", role="admin")
     batch = _staged_batch(session, uploaded_by="adam")
     login(client, "adam")
 
     page = client.get(f"/imports/{batch.id}").text
+    assert 'id="commit-form"' in page
+    assert "沒有第二個人" in page
+    assert "丟棄這批" in page
+
+
+def test_reviewer_still_cannot_commit_their_own_batch(client, session, make_user):
+    """豁免只給系統管理：審核主管看自己上傳的批次，仍要被告知原因。"""
+    make_user("rita", role="reviewer")
+    batch = _staged_batch(session, uploaded_by="rita")
+    login(client, "rita")
+
+    page = client.get(f"/imports/{batch.id}").text
     assert "你自己上傳的" in page
     assert 'id="commit-form"' not in page
-    assert "丟棄這批" in page  # 丟棄不受權責分離限制
 
 
 def test_operator_is_told_commit_belongs_to_someone_else(client, session, make_user):

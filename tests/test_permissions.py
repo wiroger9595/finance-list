@@ -33,9 +33,12 @@ MATRIX: dict[str, set[str]] = {
     "import.discard": {ADMIN, OPERATOR},
     "mapping.edit": {ADMIN, OPERATOR},
     "import.commit": {ADMIN, REVIEWER},
+    "import.void": {ADMIN, REVIEWER},
     "export.confirm": {ADMIN, REVIEWER},
     "export.void": {ADMIN, REVIEWER},
     "user.manage": {ADMIN},
+    # 產生週表會寫快照，重算還會改掉既有的金額 —— 不是唯讀，也不是審核動作
+    "weekly.generate": {ADMIN, OPERATOR},
 }
 
 

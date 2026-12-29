@@ -1,0 +1,21 @@
+{# 期間入口。總表與週表共用 —— 兩邊問的是同一件事「這一段要發多少」，
+   控制項長得不一樣只會讓人以為是兩個不同的功能。
+
+   起訖兩個都讓人填：預設的一期是週六～週五，但補算舊資料、跟 Eda 的表對帳時
+   會想看跨兩週或只看三天。只填開始就自動補成七天。 #}
+{% macro period_picker(current, current_end, user, action_label) %}
+<div class="period-picker">
+  <form method="get" action="/periods" class="row">
+    <label>開始
+      <input type="date" name="period" value="{{ current or '' }}">
+    </label>
+    <label>結束
+      <input type="date" name="period_end" value="{{ current_end or '' }}">
+    </label>
+    <button type="submit">{{ action_label }}</button>
+    {% if user.can('weekly.generate') %}
+    <button type="submit" formaction="/periods/generate">產生週表…</button>
+    {% endif %}
+  </form>
+</div>
+{% endmacro %}

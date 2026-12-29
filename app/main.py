@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,11 +17,26 @@ from app.routes import exports as export_routes
 from app.routes import imports as import_routes
 from app.routes import mappings as mapping_routes
 from app.routes import users as user_routes
+from app.routes import weekly as weekly_routes
+from app.schema import describe_pending, pending_revisions
 from app.web import render
 
 settings = get_settings()
 
-app = FastAPI(title="Finance List", docs_url=None, redoc_url=None)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # --reload 不會重跑 run.sh 的 alembic upgrade，但每次 reload 都會重走這裡。
+    # 開著 server 的期間長出新 migration 時，這是唯一會講真話的地方
+    if pending := pending_revisions():
+        raise RuntimeError(describe_pending(pending))
+    yield
+
+
+# openapi_url 也要關：只關 docs_url/redoc_url 的話，完整路由表與表單欄位名
+# 仍然不必登入就讀得到（auth 是各 route 自己 Depends，沒有全域 middleware）
+app = FastAPI(title="Finance List", docs_url=None, redoc_url=None,
+              openapi_url=None, lifespan=lifespan)
 
 # SameSite=lax 讓跨站送來的 POST 不帶 cookie，對這個只有表單的內部系統
 # 已足夠擋 CSRF，不必再自己發 token
@@ -38,6 +55,7 @@ app.include_router(mapping_routes.router)
 app.include_router(data_routes.router)
 app.include_router(export_routes.router)
 app.include_router(user_routes.router)
+app.include_router(weekly_routes.router)
 
 
 @app.exception_handler(NotAuthenticated)

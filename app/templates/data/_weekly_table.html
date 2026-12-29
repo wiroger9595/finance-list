@@ -1,0 +1,57 @@
+{# 系統從總表算出來的發放。
+
+   **一張表裡有兩種幣別**：紅利、3%/3、業績3%、進場耗損、小計是台幣，
+   MT扣帳是美元。表頭要寫出來，不然兩欄並排看起來像同一種錢 —— 匯出時
+   台幣那幾欄會換成美元，換算規則見頁面下方。 #}
+<div class="scroll" data-table>
+<table>
+  <thead><tr>
+    <th>發放日</th><th>進場日期</th><th>買入帳號</th><th>姓名</th>
+    <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率／係數</th>
+    <th class="num">紅利(NT$)</th><th class="num">3%/3(NT$)</th>
+    <th class="num">業績3%(NT$)</th><th class="num">進場耗損(NT$)</th>
+    <th class="num">小計(NT$)</th><th class="num">MT扣帳(US$)</th>
+    <th>對帳</th>
+  </tr></thead>
+  <tbody>
+  {% for p in weekly_rows %}
+  <tr>
+    {# 不標 section：哪一列是業績，看數字落在「業績3%(NT$)」那一欄就知道 #}
+    <td>{{ p.payout_date }}</td>
+    <td>{{ p.contract.trade_date }}</td>
+    <td>{{ p.contract.buy_account }}</td>
+    <td>{{ p.contract.client_name or '—' }}</td>
+    <td class="num">{% if p.contract.amount_usd is not none %}{{ p.contract.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
+    <td>
+      {%- if p.contract.bonus_day_of_month is not none -%}
+      每月 {{ '%02d' % p.contract.bonus_day_of_month }} 號
+      {%- else -%}<span class="null">—</span>{%- endif -%}
+    </td>
+    {# 這一列實際用的值，不是合約上的值 —— 人工指定生效後兩者不同，而發出去
+       的錢是照這個算的 #}
+    <td class="num">
+      {{ p.used_fx_rate }}
+      {%- if p.used_rate_coefficient %}<div class="hint">係數 {{ p.used_rate_coefficient }}</div>{% endif -%}
+      {%- if p.contract.override_fx_rate %}<div class="hint">人工指定（檔案 {{ p.contract.fx_rate or '—' }}）</div>{% endif -%}
+    </td>
+    {% for value in (p.bonus, p.bonus_3pct_third, p.bonus_3pct, p.entry_cost, p.subtotal) %}
+    <td class="num">{% if value is not none %}{{ value | twd }}{% else %}<span class="null">—</span>{% endif %}</td>
+    {% endfor %}
+    <td class="num">{% if p.mt_debit is not none %}{{ p.mt_debit | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
+    {# 這一列的目前金額欄出過沒。問的是 export_line，所以換一個金額欄答案就
+       不一樣 —— 小計出過不代表 MT 扣帳出過 #}
+    <td>
+      {%- set out = exported_map.get(p.id) -%}
+      {%- if out -%}<span class="ok">{{ out[0] }}</span><div class="hint">{{ out[1] }}</div>
+      {%- else -%}<span class="null">尚未匯出</span>{%- endif -%}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="14" class="empty">
+    這段期間還沒有產生過快照，或目前的篩選條件下沒有資料。
+  </td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="count">{{ weekly_rows | length }} 列{% if weekly_rows | length == limit %}（只顯示前 {{ limit }} 列）{% endif %}</p>

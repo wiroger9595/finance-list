@@ -80,12 +80,102 @@ def _message(field: FilterField, exc: Exception) -> str:
     return "要是數字"
 
 
+def _not_a_number(column):
+    """這一格存的不是數字 —— 區間條件對它沒有意義，不要假裝有。
+
+    匯率欄存的是 Decimal 原文字串，而總表列 86 是 'HKD7.83651'：那是 Eda 標記
+    「這列要人工指定匯率」的寫法（見 mapper 的 decimal_text）。SQLite 的
+    CAST('HKD7.83651' AS NUMERIC) 回 0 而且不報錯，於是「匯率 ≤ 35」把它當 0
+    收進來、「匯率 ≥ 30」又把它濾掉 —— 同一列在兩個方向各錯一次。
+
+    選擇讓它永遠留在結果裡而不是永遠濾掉：這一列正是最需要人盯著的那一列，
+    在篩選過的畫面上無聲消失，比出現在區間外更糟。
+    """
+    return column.is_not(None) & column.op("GLOB")("*[A-Za-z]*")
+
+
+def _or_escape(condition, escape_hatch):
+    return condition if escape_hatch is None else or_(condition, escape_hatch)
+
+
 def _column(models: Any, name: str):
     """欄位可能分屬兩個 model（週表的畫面同時有發放與合約的欄位）。"""
     for model in (models if isinstance(models, (tuple, list)) else (models,)):
         if hasattr(model, name):
             return getattr(model, name)
     raise AttributeError(f"找不到欄位 {name}")
+
+
+def _value_of(row: Any, name: str) -> Any:
+    """列上那一格的值。巢狀物件也找得到（週表的列把合約掛在 .contract 上）。"""
+    if hasattr(row, name):
+        return getattr(row, name)
+    nested = getattr(row, "contract", None)
+    return getattr(nested, name, None) if nested is not None else None
+
+
+def _as_number(value: Any) -> Decimal | None:
+    """數字區間要比的值。不是數字就回 None —— 由呼叫端決定怎麼辦。"""
+    if value is None:
+        return None
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return None
+
+
+def filter_rows(
+    rows: list[Any], fields: list[FilterField], values: Mapping[str, Any]
+) -> list[Any]:
+    """apply_filters 的記憶體版：同一份欄位定義，改成在 Python 這邊比。
+
+    週表在還沒產生快照時顯示的是從總表現算的列，那些列不在資料庫裡，套不上
+    SQL 的 WHERE。本模組開頭那句「兩份實作遲早會不一致」擋不掉有兩條路徑這
+    件事 —— 能擋的是讓它們讀同一份定義（FilterField），再用一個「兩邊答案
+    必須一樣」的測試釘住（見 test_table_filters）。
+
+    行為要逐條對齊 apply_filters，包括 _not_a_number 那個逃生口。
+    """
+
+    def keep(row: Any) -> bool:
+        for field in fields:
+            if field.kind == "custom":
+                continue
+            cells = [_value_of(row, c) for c in field.columns]
+            if field.kind == "text":
+                needle = values.get(field.name)
+                if needle is not None and not any(
+                    cell is not None and needle in str(cell) for cell in cells
+                ):
+                    return False
+            elif field.kind == "select":
+                wanted = values.get(field.name)
+                # SQL 那邊是 column == value，而 query string 進來一律是字串；
+                # 號數那一欄存的是 int，不轉就永遠對不上
+                if wanted is not None and str(cells[0]) != str(wanted):
+                    return False
+            else:
+                low_key, high_key = (f"{field.name}.{s}" for s in RANGE_SUFFIXES[field.kind])
+                cell = cells[0]
+                if field.kind == "number_range":
+                    number = _as_number(cell)
+                    if number is None:
+                        # 不是數字的值略過整個區間條件，不是算成某個數字。
+                        # 與 SQL 那側的 _not_a_number 同一個決定，理由見它的說明
+                        continue
+                    cell = number
+                if cell is None:
+                    # SQL 拿 NULL 比大小一律不成立，這裡要跟著
+                    if values.get(low_key) is not None or values.get(high_key) is not None:
+                        return False
+                    continue
+                if (low := values.get(low_key)) is not None and cell < low:
+                    return False
+                if (high := values.get(high_key)) is not None and cell > high:
+                    return False
+        return True
+
+    return [row for row in rows if keep(row)]
 
 
 def apply_filters(stmt, fields: list[FilterField], values: Mapping[str, Any], models) -> Any:
@@ -105,12 +195,15 @@ def apply_filters(stmt, fields: list[FilterField], values: Mapping[str, Any], mo
         else:
             low_key, high_key = (f"{field.name}.{s}" for s in RANGE_SUFFIXES[field.kind])
             column = columns[0]
+            # 不是數字的值要略過整個區間條件，不是算成某個數字。見 _not_a_number
+            escape_hatch = None
             if field.kind == "number_range":
                 # 匯率存的是 Decimal 原文字串，直接比會變成字典序："9" > "31.74"
+                escape_hatch = _not_a_number(column)
                 column = cast(column, Numeric)
             # 區間含端點
             if (low := values.get(low_key)) is not None:
-                stmt = stmt.where(column >= low)
+                stmt = stmt.where(_or_escape(column >= low, escape_hatch))
             if (high := values.get(high_key)) is not None:
-                stmt = stmt.where(column <= high)
+                stmt = stmt.where(_or_escape(column <= high, escape_hatch))
     return stmt

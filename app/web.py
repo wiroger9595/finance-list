@@ -10,7 +10,7 @@ from fastapi import Request
 from fastapi.templating import Jinja2Templates
 
 from app.config import BASE_DIR, get_settings
-from app.money import format_usd
+from app.money import format_twd, format_usd
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "app" / "templates"))
 
@@ -26,6 +26,7 @@ def fmt_dt(value: datetime | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
 
 templates.env.filters["dt"] = fmt_dt
 templates.env.filters["usd"] = format_usd
+templates.env.filters["twd"] = format_twd
 
 
 def flash(request: Request, message: str, level: str = "info") -> None:

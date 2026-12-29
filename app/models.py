@@ -31,7 +31,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 
-from app.permissions import VIEWER, has_perm
+from app.permissions import VIEWER, can_self_commit, has_perm
 
 
 def utcnow() -> datetime:
@@ -87,6 +87,11 @@ class User(Base):
 
     def can(self, perm: str) -> bool:
         return has_perm(self.role, perm)
+
+    @property
+    def can_self_commit(self) -> bool:
+        """能不能確認自己上傳的批次。模板用它決定畫不畫按鈕。"""
+        return can_self_commit(self.role)
 
 
 class AuditLog(Base):
@@ -203,6 +208,12 @@ class ImportBatch(Base):
     mapping_snapshot: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)
     committed_at: Mapped[datetime | None] = mapped_column(DateTime)
     committed_by: Mapped[str | None] = mapped_column(String(64))
+    # 作廢：釋放上面那道 partial unique index 佔住的名額，讓同一個檔能重匯。
+    # 不回滾已經寫進去的資料 —— 合約是跨批次累積的，哪一欄是哪一批寫的沒人
+    # 知道，所以作廢的是「這次匯入」這件事，不是它寫出來的那些數字
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime)
+    voided_by: Mapped[str | None] = mapped_column(String(64))
+    void_reason: Mapped[str | None] = mapped_column(String(255))
     total_rows: Mapped[int] = mapped_column(Integer, default=0)
     ok_rows: Mapped[int] = mapped_column(Integer, default=0)
     error_rows: Mapped[int] = mapped_column(Integer, default=0)
@@ -305,9 +316,51 @@ class Contract(Base):
     sell_account: Mapped[str | None] = mapped_column(String(64))
     client_name: Mapped[str | None] = mapped_column(String(128))
     amount_usd: Mapped[int | None] = mapped_column(BigInteger)
-    bonus_day: Mapped[str | None] = mapped_column(String(64))
-    # 匯率存 Decimal 原文字串，與 mapper 的 decimal transform 一致，不轉 float
+
+    # 紅利日拆成兩欄（來源檔 F 欄一格同時裝著兩件事，見 mapper 的 bonus_day）。
+    # 號數存整數不存「每月 02 號」原文：週報表就是按號數分組，而且「該週含月底
+    # 時要補發當月沒有的日期」那條規則是在比整數。
+    bonus_day_of_month: Mapped[int | None] = mapped_column(Integer, index=True)
+    # 出金／平倉／周年(已平倉)。存原文不做 enum —— Eda 哪天多寫一種狀態，
+    # 整批資料不該因此進不來
+    bonus_status: Mapped[str | None] = mapped_column(String(64), index=True)
+
+    # 匯率存 Decimal 原文字串，與 mapper 的 decimal transform 一致，不轉 float。
+    # 這裡也可能是非數字：總表列 86 是 'HKD7.83651'，那是 Eda 標記「要人工指定
+    # 匯率」的寫法。算報表時解不出 Decimal 就擋住不發，見 override_fx_rate。
     fx_rate: Mapped[str | None] = mapped_column(String(32))
+    # 總表 H 欄「日」。存 Decimal 原文不存整數 —— 實測只有 20／18，但總表 X2 的
+    # 註解寫「9/27MT扣帳17.4」，係數會有小數
+    rate_coefficient: Mapped[str | None] = mapped_column(String(32))
+    # 總表 I 欄。實測 345 列全是 30，但它是輸入欄不是常數 —— 不存的話哪天 Eda
+    # 改成別的值，紅利會錯得很安靜
+    bonus_days: Mapped[int | None] = mapped_column(Integer)
+    # 總表 Y 欄附註：月領／出金／複利滾存…，是領取方式不是 bonus_status
+    receipt_note: Mapped[str | None] = mapped_column(String(128))
+
+    # 總表 J～O，Eda 在檔案裡用公式算好的值。收進來不是為了拿去用 ——
+    # 系統自己算完要能逐列跟它對帳，差異才看得出來。可為 null：3%、3%/3、
+    # 進場耗損在條件不成立時來源檔就是空白。
+    bonus: Mapped[int | None] = mapped_column(BigInteger)
+    bonus_3pct: Mapped[int | None] = mapped_column(BigInteger)
+    bonus_3pct_third: Mapped[int | None] = mapped_column(BigInteger)
+    entry_cost: Mapped[int | None] = mapped_column(BigInteger)
+    subtotal: Mapped[int | None] = mapped_column(BigInteger)
+    amount_twd: Mapped[int | None] = mapped_column(BigInteger)
+
+    # 人工指定的匯率與係數。**不在 CONTRACT_COMPARE_FIELDS 裡** —— 它們是人在
+    # 網頁上填的、不在 Eda 的檔案裡，進了那份清單的話下一次重匯會把它們寫回
+    # None，列 86 指定的 33.1 就這樣靜悄悄消失。
+    #
+    # 算報表時：匯率先看 override_fx_rate，沒有才用 fx_rate；係數同理。
+    override_fx_rate: Mapped[str | None] = mapped_column(String(32))
+    override_rate_coefficient: Mapped[str | None] = mapped_column(String(32))
+    override_reason: Mapped[str | None] = mapped_column(Text)
+
+    # 總表 Z 欄單號（WV 1392 / WI 1043）與備註。備註在來源檔散在 AA/AB/AC
+    # 三欄且互不重疊，請 Eda 併成一欄 —— 一個內部欄位只能對到一個來源欄。
+    doc_no: Mapped[str | None] = mapped_column(String(32))
+    remark: Mapped[str | None] = mapped_column(Text)
     first_seen_batch_id: Mapped[int | None] = mapped_column(ForeignKey("import_batch.id"))
     last_seen_batch_id: Mapped[int | None] = mapped_column(ForeignKey("import_batch.id"))
     # 這張合約【最近一次】出現在哪一次匯出裡（與 BonusPeriod 同一套語意）。
@@ -321,6 +374,45 @@ class Contract(Base):
     periods: Mapped[list["BonusPeriod"]] = relationship(
         back_populates="contract", cascade="all, delete-orphan"
     )
+    lots: Mapped["ContractLots | None"] = relationship(
+        back_populates="contract", cascade="all, delete-orphan", uselist=False
+    )
+    payouts: Mapped[list["WeeklyPayout"]] = relationship(
+        back_populates="contract", cascade="all, delete-orphan"
+    )
+
+
+class ContractLots(Base):
+    """一張合約的手數與複利（總表 P～W）。
+
+    跟 contract 分成兩張表，是照規格自己劃的那條線：「截止日只影響手數，不影響
+    週報表的紅利和業績 3%」。手數有自己的時間基準（當月截止日、系統日期、複利
+    入帳日），跟紅利那一套完全不交集 —— 分開之後算週報表的那一側不必認識它。
+
+    一對一，所以 contract_id 直接當主鍵，不另外發一個 id。
+
+    金額型欄位（手數、手數小計、當月複利、複利手數小計）存 Decimal 原文字串，
+    **不走 micro-USD** —— 它們是口數不是錢，money.py 那一套不適用。實測有 -2.5、
+    0.25、0.03 這種值，而 W 複利手數小計 = U 當月複利 × V 複利天數（0.03 × 666
+    = 19.98）也驗得過。
+    """
+
+    __tablename__ = "contract_lots"
+
+    contract_id: Mapped[int] = mapped_column(
+        ForeignKey("contract.id", ondelete="CASCADE"), primary_key=True
+    )
+    system_date: Mapped[date | None] = mapped_column(Date)
+    lots: Mapped[str | None] = mapped_column(String(32))
+    lot_days: Mapped[int | None] = mapped_column(Integer)
+    lots_subtotal: Mapped[str | None] = mapped_column(String(32))
+    compound_date: Mapped[date | None] = mapped_column(Date)
+    compound_monthly: Mapped[str | None] = mapped_column(String(32))
+    # 複利天數沒有 30 天上限（手數的 R 欄才有）—— 實測是 666 天
+    compound_days: Mapped[int | None] = mapped_column(Integer)
+    compound_lots_subtotal: Mapped[str | None] = mapped_column(String(32))
+
+    contract: Mapped[Contract] = relationship(back_populates="lots")
 
 
 class BonusPeriod(Base):
@@ -368,6 +460,102 @@ class BonusPeriod(Base):
     export_file_name: Mapped[str | None] = mapped_column(String(128), index=True)
 
     contract: Mapped[Contract] = relationship(back_populates="periods")
+
+
+class WeeklyReport(Base):
+    """一次「產生這一期的週表」。
+
+    與 bonus_period 那條線並存：bonus_period 是 Eda 的週表工作表匯進來的，
+    這裡是系統自己從總表算出來的。兩邊同一期擺在一起就是對帳，差異看得見。
+
+    同一期可以有很多筆（每重算一次一筆），WeeklyPayout.report_id 指向最近一次。
+    """
+
+    __tablename__ = "weekly_report"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    period_start: Mapped[date] = mapped_column(Date, index=True)
+    period_end: Mapped[date] = mapped_column(Date)
+
+    # 算這一期時用的是哪一版規則。MT 扣帳係數與捨入在來源檔裡本來就不一致，
+    # 系統取了多數決的那一套；Eda 回覆後會有 v2，而已經發出去的那幾期必須
+    # 還能說出自己是用哪一版算的
+    rule_version: Mapped[str] = mapped_column(String(16))
+
+    generated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    generated_by: Mapped[str] = mapped_column(String(64))
+
+    line_count: Mapped[int] = mapped_column(Integer, default=0)
+    blocked_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 小計合計（台幣 micros）。畫面要的數字，每次都重算一遍沒有意義
+    subtotal_twd: Mapped[int] = mapped_column(BigInteger, default=0)
+
+    # 因為「買入帳號 + 進場日」撞號而被合併掉的合約數（docs/eda-問題清單.md A0）。
+    # 合併掉的是不同的錢，所以這一期會少發 —— 數字為 0 之前，這份報表不能
+    # 當成「全部」看待，畫面與匯出確認頁都要把它講出來
+    collision_contracts: Mapped[int] = mapped_column(Integer, default=0)
+    collision_note: Mapped[str | None] = mapped_column(Text)
+
+    payouts: Mapped[list["WeeklyPayout"]] = relationship(back_populates="report")
+
+
+class WeeklyPayout(Base):
+    """這一期這張合約要發的錢（系統算的）。
+
+    身分跟 bonus_period 同構，是刻意的：對帳就是一個 join。
+
+    **id 必須穩定。** export_line.source_id 是整數，「這筆錢出過沒」靠它問。
+    重算若是刪掉重建一批新列，已匯出的那些會回到「尚未匯出」，操作者照提示
+    用「只匯沒出過的」再匯一次，同一筆錢就上傳 CRM 兩次。所以重算是 upsert
+    同一列，不是新增一批。
+
+    **一張表裡有兩種幣別**：bonus / bonus_3pct / bonus_3pct_third / entry_cost /
+    subtotal 都乘過匯率，是台幣；mt_debit 沒乘匯率，是美元。見
+    app/weekly.py 的 TWD_FIELDS。
+    """
+
+    __tablename__ = "weekly_payout"
+    __table_args__ = (
+        UniqueConstraint("contract_id", "period_start", name="uq_weekly_payout"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    contract_id: Mapped[int] = mapped_column(
+        ForeignKey("contract.id", ondelete="CASCADE"), index=True
+    )
+    period_start: Mapped[date] = mapped_column(Date, index=True)
+    period_end: Mapped[date] = mapped_column(Date)
+
+    # bonus = 紅利區（紅利日落在本期）；perf3 = 業績 3% 區（進場滿 7 天落在本期）。
+    # 實測六期兩區互斥，所以它不進唯一鍵，只說明這一列為什麼會在這裡
+    section: Mapped[str] = mapped_column(String(16), index=True)
+    # 這一列實際發放的那一天。月底補發時它不等於紅利日號數（11 月沒有 31 號，
+    # 那幾列發在 11/30），所以不能從號數反推，要存
+    payout_date: Mapped[date] = mapped_column(Date, index=True)
+
+    bonus: Mapped[int | None] = mapped_column(BigInteger)
+    bonus_3pct: Mapped[int | None] = mapped_column(BigInteger)
+    bonus_3pct_third: Mapped[int | None] = mapped_column(BigInteger)
+    entry_cost: Mapped[int | None] = mapped_column(BigInteger)
+    subtotal: Mapped[int] = mapped_column(BigInteger)
+    mt_debit: Mapped[int | None] = mapped_column(BigInteger)
+
+    # 這一次實際用的匯率與係數。人工指定生效後它跟 contract.fx_rate 不同，
+    # 而發出去的錢是照這個算的 —— 不存就再也說不清當時是用什麼算的
+    used_fx_rate: Mapped[str] = mapped_column(String(32))
+    used_rate_coefficient: Mapped[str | None] = mapped_column(String(32))
+
+    report_id: Mapped[int] = mapped_column(ForeignKey("weekly_report.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+    # 與 BonusPeriod 同一套語意：最近一次出現在哪一份匯出裡。「出過沒」要問
+    # ExportLine，這兩欄只是畫面上的快速顯示
+    export_code: Mapped[str | None] = mapped_column(String(32), index=True)
+    export_file_name: Mapped[str | None] = mapped_column(String(128), index=True)
+
+    contract: Mapped[Contract] = relationship(back_populates="payouts")
+    report: Mapped[WeeklyReport] = relationship(back_populates="payouts")
 
 
 class ExportRecord(Base):

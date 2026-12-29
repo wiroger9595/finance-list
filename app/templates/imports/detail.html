@@ -8,12 +8,15 @@
   <dl class="meta">
     <dt>檔名</dt><dd>{{ batch.filename }}</dd>
     <dt>來源格式</dt><dd>{{ profile.name }}（{{ profile.code }}）</dd>
-    <dt>狀態</dt><dd><span class="tag {{ batch.status }}">{{ {'awaiting_mapping':'待對照','parsed':'待確認','committed':'已匯入'}.get(batch.status, batch.status) }}</span></dd>
+    <dt>狀態</dt><dd><span class="tag {{ batch.status }}">{{ {'awaiting_mapping':'待對照','parsed':'待確認','committed':'已匯入','voided':'已作廢'}.get(batch.status, batch.status) }}</span></dd>
     <dt>總列數</dt><dd>{% if batch.status == 'awaiting_mapping' %}{{ batch.total_rows }}（還沒對照，尚未讀進資料列）{% else %}{{ batch.total_rows }}（成功 {{ batch.ok_rows }}、失敗 {{ batch.error_rows }}）{% endif %}</dd>
     <dt>檔案雜湊</dt><dd><code class="hash">{{ batch.file_sha256 }}</code></dd>
     <dt>上傳</dt><dd>{{ batch.uploaded_at | dt }} by {{ batch.uploaded_by }}</dd>
     {% if batch.period_start %}
     <dt>期間</dt><dd>{{ batch.period_start }} ～ {{ batch.period_end }}</dd>
+    {% endif %}
+    {% if batch.voided_at %}
+    <dt>作廢</dt><dd>{{ batch.voided_at | dt }} by {{ batch.voided_by }}　{{ batch.void_reason }}</dd>
     {% endif %}
     {% if batch.committed_at %}
     <dt>匯入</dt><dd>{{ batch.committed_at | dt }} by {{ batch.committed_by }}</dd>
@@ -26,6 +29,21 @@
     與這批被記成的 {{ batch.period_start }} ～ {{ batch.period_end }} 不一致。
     期間是以上傳當下的日期推算的 —— 如果這是補匯舊檔，或 Eda 複製上週的檔忘了改表名，
     這批資料就會記到錯的期間。確認無誤再匯入。
+  </p>
+  {% endif %}
+
+  {# 解不出數字的值照原文收進來了。不是錯誤列 —— 但算報表時會被擋住不發，
+     所以按確認之前要知道是哪幾列。 #}
+  {% if tolerated %}
+  <p class="bad">
+    有 {{ tolerated | length }} 列的值不是數字，資料照收，但算報表時這些列會被擋住不發，
+    要先在合約頁指定實際要用的值：
+    {% for row_number, label, value in tolerated[:10] %}
+    <br>第 {{ row_number }} 列的{{ label }}是「{{ value }}」
+    {%- endfor %}
+    {%- if tolerated | length > 10 %}
+    <br>（還有 {{ tolerated | length - 10 }} 列沒列出來）
+    {%- endif %}
   </p>
   {% endif %}
 
@@ -42,14 +60,46 @@
   </div>
   {% endif %}
 
+  {% if batch.status == 'committed' and user.can('import.void') %}
+  {# 作廢只釋放「同檔案同格式只能匯入一次」的名額，不動已經寫進去的數字 ——
+     原因必填，事後要回答「為什麼作廢」只剩那一欄 #}
+  <div class="actions">
+    <p class="hint">
+      欄位對照錯了要重匯的話，先作廢這一批。
+      <strong>已經寫進去的資料不會還原</strong> —— 作廢的是「這次匯入」，
+      數字要更正得靠重匯一次蓋過去。
+    </p>
+    <form method="post" action="/imports/{{ batch.id }}/void">
+      <label>作廢原因
+        <input type="text" name="reason" maxlength="255" required
+               placeholder="例：欄位對照漏了係數與天數，要用修好的對照重匯">
+      </label>
+      <button type="submit" class="danger">作廢這批</button>
+    </form>
+  </div>
+  {% endif %}
+
+  {% if batch.status == 'voided' %}
+  <div class="actions">
+    <p class="hint">
+      這批已作廢，同一個檔可以重新上傳。已經寫進去的資料沒有變動 ——
+      重匯一次才會蓋過去。
+    </p>
+  </div>
+  {% endif %}
+
   {% if batch.status == 'parsed' %}
   <div class="actions">
     {% if not user.can('import.commit') %}
     <p class="hint">確認匯入要由有審核權限的人來按。</p>
-    {% elif batch.uploaded_by == user.username %}
+    {% elif batch.uploaded_by == user.username and not user.can_self_commit %}
     {# 權責分離：service 層本來就會擋，這裡只是不要讓人按了才被打回票 #}
     <p class="hint">這批是你自己上傳的，要由另一個人確認匯入。</p>
     {% else %}
+    {% if batch.uploaded_by == user.username %}
+    {# 自審跟正常審核在畫面上要分得出來，否則事後看紀錄才發現沒有人覆核過 #}
+    <p class="hint">這批是你自己上傳的，沒有第二個人看過。按下去就直接入帳。</p>
+    {% endif %}
     <form method="post" action="/imports/{{ batch.id }}/commit" id="commit-form">
       {% if batch.error_rows %}
       <label class="check">

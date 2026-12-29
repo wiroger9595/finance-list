@@ -22,7 +22,32 @@ from app.money import MoneyError, to_micros_rounded
 ISO_DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-TRANSFORMS = ("text", "money", "decimal", "int", "date", "datetime", "email", "account_no", "bool")
+TRANSFORMS = (
+    "text", "money", "decimal", "decimal_text", "int", "date", "datetime",
+    "email", "account_no", "bool", "bonus_day",
+)
+
+# 會一次產出多個內部欄位的 transform，以及它產出哪幾個。
+#
+# 一般的 transform 是「一個來源欄 → 一個內部欄位」，target_field 就是
+# normalized 的 key。紅利日不是：來源檔的 F 欄一格裡同時裝著日期和狀態
+# （「每月 02 號」或「出金」），而這兩件事在 contract 上是兩欄。
+#
+# 拆的位置刻意放在這裡而不是寫入層：CONTRACT_COMPARE_FIELDS 一份清單同時
+# 決定比對、新增、覆蓋三件事，前提是 normalized 的 key 就是 contract 的欄名。
+# 在寫入層拆會讓那個前提不成立。
+#
+# 代價是這類 transform 的 target_field 不等於 normalized 的 key —— 所以列在
+# 這裡，是明寫的例外而不是隱性行為。
+SPLIT_TRANSFORMS = {"bonus_day": ("bonus_day_of_month", "bonus_status")}
+
+# 拆出來的欄位在畫面上叫什麼。預覽頁的表頭用的是對照設定的 display_name
+# （「紅利日」），一格拆成兩欄之後兩個表頭會長得一模一樣 —— 審核者分不出
+# 哪一欄是號數、哪一欄是狀態。
+SPLIT_FIELD_LABELS = {"bonus_day_of_month": "號數", "bonus_status": "狀態"}
+
+# 「每月 02 號」：來源檔補零又帶空格，但不能假設它永遠這樣寫
+_BONUS_DAY_RE = re.compile(r"^每月\s*(\d{1,2})\s*號$")
 
 
 class MappingError(Exception):
@@ -177,6 +202,26 @@ def apply_transform(value: str | None, transform: str, column: str) -> Any:
             return str(Decimal(text.replace(",", "")))
         except InvalidOperation as exc:
             raise MappingError(column, f"數值無法解析：{text!r}") from exc
+    if kind == "decimal_text":
+        # 解得出就正規化，解不出原文照存而且不報錯。
+        #
+        # 總表列 86 的匯率是 'HKD7.83651' —— 那是 Eda 標記「這列要人工指定匯率」
+        # 的寫法，不是打錯字。濾掉整列會讓 20261212-20261218 的紅利合計少
+        # 24,825；把 HKD 砍掉只留 7.83651 會算出 5,877（差 18,948，而且不報錯）。
+        # 兩種都比原文照存糟。算報表那一側解不出 Decimal 就擋住不發，所以錯的
+        # 匯率不會變成錢。
+        try:
+            return str(Decimal(text.replace(",", "")))
+        except InvalidOperation:
+            return text
+    if kind == "bonus_day":
+        # 一格兩件事：日期或狀態，不會同時有。見 SPLIT_TRANSFORMS。
+        matched = _BONUS_DAY_RE.match(text)
+        if matched is not None:
+            return {"bonus_day_of_month": int(matched.group(1)), "bonus_status": None}
+        # 狀態不比對白名單：實測只有出金／平倉／周年(已平倉) 三種，但 Eda 哪天
+        # 多寫一種，整批資料不該因此進不來
+        return {"bonus_day_of_month": None, "bonus_status": text}
     if kind == "int":
         try:
             return int(Decimal(text.replace(",", "")))
@@ -218,6 +263,14 @@ def map_row(row_number: int, values: dict[str, str | None], rules: list[MappingR
             continue
         if converted is None and rule.required:
             result.errors.append(MappingError(rule.source_column, "必填欄位是空的"))
+            continue
+        split_targets = SPLIT_TRANSFORMS.get(rule.transform.partition(":")[0])
+        if split_targets is not None:
+            # 空格子也要讓兩個欄位都現身（值是 None），否則比對時這張合約會缺 key，
+            # 看起來像「這一欄沒對到來源」而不是「來源是空的」
+            result.normalized.update(
+                dict.fromkeys(split_targets) if converted is None else converted
+            )
             continue
         result.normalized[rule.target_field] = converted
     return result

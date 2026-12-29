@@ -164,3 +164,61 @@ def test_valid_pairs_have_no_problems():
 def test_money_rounds_float_noise_from_excel():
     # openpyxl 把 86913 吐成 86912.99999999999，表尾的浮點尾數不該讓整列掉掉
     assert apply_transform("86912.99999999999", "money", "紅利") == 86_913_000_000
+
+
+# ─── 紅利日拆欄與非數字匯率（spec 2026-12-28 §2）──────────────────────────
+
+@pytest.mark.parametrize("text,day", [
+    ("每月 02 號", 2),      # 來源檔就是補零又帶空格
+    ("每月 29 號", 29),
+    ("每月 2 號", 2),       # 不補零也要讀得到
+    ("每月31號", 31),       # 沒有空格也要讀得到
+])
+def test_bonus_day_splits_out_the_day_of_month(text, day):
+    assert apply_transform(text, "bonus_day", "紅利日") == {
+        "bonus_day_of_month": day, "bonus_status": None,
+    }
+
+
+@pytest.mark.parametrize("status", ["出金", "平倉", "周年(已平倉)"])
+def test_bonus_day_keeps_status_verbatim(status):
+    """狀態不做 enum —— 出現沒見過的狀態不該整批擋掉。"""
+    assert apply_transform(status, "bonus_day", "紅利日") == {
+        "bonus_day_of_month": None, "bonus_status": status,
+    }
+
+
+def test_unknown_bonus_day_status_is_not_an_error():
+    assert apply_transform("轉倉", "bonus_day", "紅利日") == {
+        "bonus_day_of_month": None, "bonus_status": "轉倉",
+    }
+
+
+def test_split_transform_lands_both_fields_in_normalized():
+    """field_mapping 只有一列，normalized 卻要出現兩個 key。"""
+    row = map_row(4, {"紅利日": "每月 29 號"},
+                  [MappingRule("紅利日", "bonus_day", "bonus_day")])
+    assert row.ok
+    assert row.normalized == {"bonus_day_of_month": 29, "bonus_status": None}
+
+
+def test_non_numeric_rate_is_kept_verbatim_instead_of_failing():
+    """總表列 86 的 HKD7.83651。
+
+    濾掉這一列會讓 20261212-20261218 的紅利合計少 24,825；把 HKD 砍掉只留
+    7.83651 會算出 5,877（差 18,948 而且不報錯）。所以原文照存，由第②段擋。
+    """
+    assert apply_transform("HKD7.83651", "decimal_text", "匯率") == "HKD7.83651"
+
+
+def test_numeric_rate_is_still_normalised():
+    # 與既有的 decimal 一致：逗號拿掉，尾零保留（Decimal 不會替你四捨五入）
+    assert apply_transform("1,234.5", "decimal_text", "匯率") == "1234.5"
+    assert apply_transform("33.100", "decimal_text", "匯率") == "33.100"
+
+
+def test_non_numeric_rate_does_not_make_the_row_fail():
+    row = map_row(86, {"匯率": "HKD7.83651"},
+                  [MappingRule("匯率", "fx_rate", "decimal_text")])
+    assert row.ok
+    assert row.normalized == {"fx_rate": "HKD7.83651"}

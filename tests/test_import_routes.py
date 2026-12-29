@@ -219,3 +219,180 @@ def test_reuploading_an_already_imported_file_is_ignored_not_an_error(
     assert 'class="flash error"' not in page
     # 防線還在：沒有因為放寬訊息就多建一個批次
     assert session.scalar(select(func.count(ImportBatch.id))) == 1
+
+
+# --- 作廢已匯入的批次，讓同一個檔能用修好的對照重匯 ---
+
+
+def _committed_batch(session, body=CSV.encode("utf-8")) -> ImportBatch:
+    batch = ImportBatch(
+        filename="eda.csv",
+        file_sha256=sha256_of(body),
+        file_size=len(body),
+        profile_code="eda_daily",
+        status="committed",
+        uploaded_by="eda",
+        committed_by="wendy",
+        committed_at=datetime(2026, 12, 24, 7, 57),
+    )
+    session.add(batch)
+    session.commit()
+    return batch
+
+
+def test_an_imported_batch_offers_a_way_to_void_it(logged_in, profile, session):
+    batch = _committed_batch(session)
+    page = logged_in.get(f"/imports/{batch.id}").text
+    assert f'action="/imports/{batch.id}/void"' in page
+    # 按下去會發生什麼要寫在按鈕旁邊，不是按完才知道
+    assert "已經寫進去的資料不會還原" in page
+
+
+def test_voiding_lets_the_same_file_be_uploaded_again(logged_in, profile, session):
+    batch = _committed_batch(session)
+    assert _upload(logged_in).headers["location"] == "/imports"   # 先擋下
+
+    logged_in.post(f"/imports/{batch.id}/void",
+                   data={"reason": "對照漏了係數"}, follow_redirects=False)
+    session.expire_all()
+    assert session.get(ImportBatch, batch.id).status == "voided"
+
+    assert _upload(logged_in).headers["location"] != "/imports"
+    assert session.scalar(select(func.count(ImportBatch.id))) == 2
+
+
+def test_voiding_without_a_reason_comes_back_with_the_message(logged_in, profile, session):
+    batch = _committed_batch(session)
+    logged_in.post(f"/imports/{batch.id}/void", data={"reason": ""},
+                   follow_redirects=False)
+    session.expire_all()
+    assert session.get(ImportBatch, batch.id).status == "committed"
+    assert "作廢原因" in logged_in.get(f"/imports/{batch.id}").text
+
+
+def test_the_void_button_is_hidden_from_roles_that_cannot_use_it(
+    client, make_user, profile, session
+):
+    """財務操作看得到批次，但作廢是審核主管的事（見 permissions.ROLE_PERMS）。"""
+    batch = _committed_batch(session)
+    make_user("ops", role="operator")
+    client.post("/login", data={"username": "ops", "password": PASSWORD})
+    page = client.get(f"/imports/{batch.id}")
+    assert page.status_code == 200
+    assert f'action="/imports/{batch.id}/void"' not in page.text
+
+
+# --- 拆欄位的 transform（紅利日 → 號數 + 狀態）在預覽頁看得見 ---
+
+CSV_WITH_BONUS_DAY = (
+    "客戶信箱,帳號,金額,日期,紅利日\n"
+    "alice@example.com,0012345,100.00,2026-04-01,每月 02 號\n"
+    "bob@example.com,0012346,50.5,2026-04-02,出金\n"
+)
+
+
+@pytest.fixture
+def profile_with_bonus_day(session, profile):
+    session.add(
+        FieldMapping(profile_code=profile.code, source_column="紅利日",
+                     target_field="bonus_day", transform="bonus_day",
+                     display_name="紅利日", sort_order=4)
+    )
+    session.commit()
+    return profile
+
+
+def _stage_bonus_day(client, session):
+    _upload(client, CSV_WITH_BONUS_DAY)
+    batch = session.scalars(select(ImportBatch)).one()
+    _confirm(client, batch.id, pair_bonus_day="紅利日")
+    return batch.id
+
+
+def test_preview_shows_the_values_a_split_transform_produced(
+    logged_in, profile_with_bonus_day, session
+):
+    """紅利日拆成號數與狀態兩欄，預覽頁得畫出那兩欄的值。
+
+    審核者是另一個人，按下確認前就只有這張表可以看。拿 target_field
+    （bonus_day）當 key 去取值的話 normalized 裡根本沒有這個鍵，每一列都會畫成
+    「—」，看起來像來源是空的 —— 正是 map_row 那段註解說要避免的誤導。
+    """
+    batch_id = _stage_bonus_day(logged_in, session)
+
+    page = logged_in.get(f"/imports/{batch_id}")
+
+    assert "出金" in page.text, "紅利日的狀態沒有出現在預覽表裡"
+
+
+def test_preview_heading_names_both_halves_of_a_split_field(
+    logged_in, profile_with_bonus_day, session
+):
+    """兩欄要分得出哪欄是號數、哪欄是狀態，不能兩個表頭都叫「紅利日」。"""
+    batch_id = _stage_bonus_day(logged_in, session)
+
+    page = logged_in.get(f"/imports/{batch_id}")
+
+    assert "紅利日（號數）" in page.text
+    assert "紅利日（狀態）" in page.text
+
+
+# ─── 寬容過的值要講出來（spec 2026-12-28 §4）──────────────────────────────
+
+RATE_CSV = (
+    "客戶信箱,帳號,金額,日期,匯率\n"
+    "alice@example.com,0012345,100.00,2026-04-01,33.1\n"
+    "bob@example.com,0012346,200.00,2026-04-02,HKD7.83651\n"
+)
+
+
+@pytest.fixture
+def profile_with_rate(session, profile) -> SourceProfile:
+    session.add(FieldMapping(profile_code=profile.code, source_column="匯率",
+                             target_field="fx_rate", transform="decimal_text",
+                             display_name="匯率", sort_order=4))
+    session.commit()
+    return profile
+
+
+def _stage(client, session, body):
+    client.post("/imports", data={"profile_code": "eda_daily"},
+                files={"file": ("eda.csv", body.encode("utf-8"), "text/csv")},
+                follow_redirects=False)
+    batch = session.scalars(select(ImportBatch).order_by(ImportBatch.id.desc())).first()
+    _confirm(client, batch.id, pair_fx_rate="匯率")
+    return batch
+
+
+def test_preview_names_the_rows_whose_value_was_not_a_number(logged_in, profile_with_rate,
+                                                             session):
+    """decimal_text 讓非數字進得來，但不能讓它安靜地進來。
+
+    總表列 86 的 'HKD7.83651' 就是這種列 —— 算報表時會被擋住不發，所以審核者
+    按確認之前就該知道有幾列是這樣、是哪幾列。
+    """
+    batch = _stage(logged_in, session, RATE_CSV)
+    page = logged_in.get(f"/imports/{batch.id}")
+
+    assert "HKD7.83651" in page.text
+    assert "匯率" in page.text
+    assert "第 3 列" in page.text          # 標題在第 1 列，所以那一筆是第 3 列
+
+
+def test_preview_says_nothing_when_every_value_parsed(logged_in, profile_with_rate, session):
+    body = RATE_CSV.replace("HKD7.83651", "31.25")
+    batch = _stage(logged_in, session, body)
+    page = logged_in.get(f"/imports/{batch.id}")
+
+    assert "不是數字" not in page.text
+
+
+def test_tolerated_values_are_not_error_rows(logged_in, profile_with_rate, session):
+    """標示而不是擋 —— 這一列照收。"""
+    from app.models import ImportError as ImportErrorRow
+
+    batch = _stage(logged_in, session, RATE_CSV)
+    assert session.scalar(
+        select(func.count()).select_from(ImportErrorRow)
+        .where(ImportErrorRow.batch_id == batch.id)
+    ) == 0

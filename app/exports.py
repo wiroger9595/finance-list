@@ -29,6 +29,10 @@ DATA = "data"
 # export_line.source_kind
 PERIOD = "period"
 CONTRACT = "contract"
+# weekly_payout 的一列（系統從總表算出來的那一期），與 PERIOD（Eda 的週表
+# 工作表匯進來的）各自獨立 —— 兩邊的 id 是兩個不相干的序號，混用會把別人
+# 的匯出紀錄算到自己頭上
+WEEKLY = "weekly"
 
 GENERATED = "generated"
 CONFIRMED = "confirmed"

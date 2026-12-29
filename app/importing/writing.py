@@ -19,6 +19,8 @@ from sqlalchemy.orm import Session
 from app.audit import record_action
 from app.contracts import (
     CONTRACT_COMPARE_FIELDS,
+    CONTRACT_FIELDS_FROM_PERIOD_ROW,
+    LOTS_FIELDS,
     PERIOD_COMPARE_FIELDS,
     RowDecision,
     RowStatus,
@@ -26,9 +28,20 @@ from app.contracts import (
     contract_key,
     period_key_of,
 )
-from app.models import BonusPeriod, Contract, ImportBatch, RawRecord, SourceProfile, utcnow
+from app.models import (
+    BonusPeriod,
+    Contract,
+    ContractLots,
+    ImportBatch,
+    RawRecord,
+    SourceProfile,
+    utcnow,
+)
 
 INSERT_CHUNK = 500
+
+# contract_lots 裡的 Date 欄位。mapper 的 date transform 回 ISO 字串，寫進去前要轉
+_LOTS_DATE_FIELDS = ("system_date", "compound_date")
 
 
 def bulk_insert(session: Session, model: type, rows: Sequence[dict[str, Any]]) -> None:
@@ -149,14 +162,25 @@ def write_records(
     ).all()
     rows = [(r.source_row_number, r.normalized) for r in records]
     keys = [k for k in (contract_key(v) for _, v in rows) if k is not None]
+    # 這個來源的列可以寫進 contract 的哪幾欄。週表少掉兩張表同名的那四個金額欄
+    # —— 它那幾欄裝的是這一期發的錢，不是合約的對帳值
+    fields = (
+        CONTRACT_FIELDS_FROM_PERIOD_ROW
+        if profile.record_kind == "bonus_period"
+        else CONTRACT_COMPARE_FIELDS
+    )
     # 查一次就好：比對要的是欄位值，寫入要的是同一批 ORM 物件
     contracts = load_contracts(session, keys)
+    # 「DB 本來就有」的鍵，趁 contracts 混進這批新建的合約之前先留一份。
+    # 不能拿 decisions 的狀態去推：同一個檔裡同一張合約出現兩次時，第二列是
+    # SEEN，照狀態推會把這個鍵也算成既有的，連第一列新建合約的手數都擋掉。
+    existing_keys = set(contracts)
     decisions = {
         d.row_number: d
         for d in classify_rows(
             rows,
             existing={k: contract_fields(c) for k, c in contracts.items()},
-            compare_fields=CONTRACT_COMPARE_FIELDS,
+            compare_fields=fields,
         )
     }
 
@@ -179,7 +203,7 @@ def write_records(
                 counts[decision.status.value] += 1
                 if decision.key in overwrite_keys:
                     new_contracts[decision.key].update(
-                        {f: values.get(f) for f in CONTRACT_COMPARE_FIELDS}
+                        {f: values.get(f) for f in fields}
                     )
                     counts["overwritten"] += 1
                 continue
@@ -190,25 +214,27 @@ def write_records(
                 "last_seen_batch_id": batch.id,
                 "created_at": utcnow(),
                 "updated_at": utcnow(),
-                **{f: values.get(f) for f in CONTRACT_COMPARE_FIELDS},
+                **{f: values.get(f) for f in fields},
             }
             counts["new"] += 1
             continue
+        # 這個鍵 DB 裡已經有了。沒勾覆蓋就整列不動 —— 合約欄位、手數、連
+        # last_seen_batch_id 都不寫。總表是累積清單，每次重匯幾乎整份都是舊
+        # 列；「只進新合約，要改就明確勾」比「哪幾欄會被悄悄換掉」好解釋。
+        counts[decision.status.value] += 1
+        if decision.key not in overwrite_keys:
+            continue
         if decision.status is RowStatus.CONFLICT:
-            counts["conflict"] += 1
-            if decision.key in overwrite_keys:
-                record_action(
-                    session,
-                    actor=actor,
-                    action="contract.overwrite",
-                    object_type="contract",
-                    object_id=f"{decision.key[0]}@{decision.key[1]}",
-                    detail={"differences": {k: list(v) for k, v in decision.differences.items()}},
-                )
-                _apply_contract_fields(contract, values)
-                counts["overwritten"] += 1
-        else:
-            counts["seen"] += 1
+            record_action(
+                session,
+                actor=actor,
+                action="contract.overwrite",
+                object_type="contract",
+                object_id=f"{decision.key[0]}@{decision.key[1]}",
+                detail={"differences": {k: list(v) for k, v in decision.differences.items()}},
+            )
+            counts["overwritten"] += 1
+        _apply_contract_fields(contract, values, fields)
         contract.last_seen_batch_id = batch.id
 
     if new_contracts:
@@ -216,6 +242,11 @@ def write_records(
         # 一次把 id 撈回來，期間發放要用它掛 contract_id
         contracts.update(load_contracts(session, list(new_contracts)))
     session.flush()
+
+    # 跟合約欄位同一道閘門：DB 裡已經有這張合約、又沒勾覆蓋，手數也不動。
+    # 只擋一半的話，審核者按下確認時以為自己保留了舊資料，實際上手數已經被
+    # 換掉了 —— 而且 record_action 記的是合約欄位，查不到這件事。
+    _write_lots(session, rows, contracts, blocked_keys=existing_keys - overwrite_keys)
 
     if profile.record_kind == "bonus_period":
         # 合約層的計數對週表沒有意義（週表的「新」指的是這一期的發放），
@@ -226,10 +257,89 @@ def write_records(
     return counts
 
 
-def _apply_contract_fields(contract: Contract, values: dict[str, Any]) -> None:
-    """比對哪幾欄就寫哪幾欄 —— 兩邊各列一次清單，遲早會有一欄只改到一邊。"""
-    for field in CONTRACT_COMPARE_FIELDS:
+def _apply_contract_fields(
+    contract: Contract, values: dict[str, Any], fields: tuple[str, ...]
+) -> None:
+    """比對哪幾欄就寫哪幾欄 —— 兩邊各列一次清單，遲早會有一欄只改到一邊。
+
+    fields 由呼叫端決定，因為週表能寫的比總表少（見 write_records）。
+    """
+    for field in fields:
         setattr(contract, field, values.get(field))
+
+
+def _write_lots(
+    session: Session,
+    rows: Sequence[tuple[int, dict[str, Any]]],
+    contracts: dict[tuple[str, str], Contract],
+    *,
+    blocked_keys: set[tuple[str, ...]],
+) -> None:
+    """手數／複利寫進 contract_lots（總表 P～W）。
+
+    blocked_keys 是「這次不採用」的那些列：DB 裡已經有這張合約、又沒勾覆蓋。
+    手數跟合約欄位同屬一列，閘門只擋一半的話，審核者按下確認時以為自己保留了
+    舊資料，實際上手數已經被換掉了 —— 而且 record_action 記的是合約欄位，
+    查不到這件事。
+
+    代價是既有合約的手數只有勾覆蓋那條路能更新（見 test_import_service.py 的
+    test_lots_added_later_do_not_land_on_an_existing_contract）。
+
+    整組都是空的就不建列 —— 總表 371 列裡只有一半有手數、複利更是只有 3 列，
+    為空資料建一堆空列只會讓之後 join 出來的東西難讀。
+
+    不回報計數：手數不是「發不發錢」的依據（規格說截止日只影響手數，不影響
+    週報表），預覽頁的新增／衝突數講的是合約與發放，混進手數會讓那些數字
+    對不上人在畫面上數的列數。
+    """
+    wanted: dict[int, dict[str, Any]] = {}
+    for _, values in rows:
+        key = contract_key(values)
+        if key is None or key in blocked_keys:
+            continue
+        contract = contracts.get(key)
+        if contract is None or contract.id is None:
+            continue
+        payload = {f: values.get(f) for f in LOTS_FIELDS}
+        # mapper 的 date transform 回的是 ISO 字串，Date 欄位只收 date 物件。
+        # 合約那邊是靠 date.fromisoformat(decision.key[1]) 明轉的，這裡同理 ——
+        # 不轉的話 SQLite 會丟「only accepts Python date objects」，而 libsql
+        # 在同一個情況是靜靜寫進去一個字串。
+        for field in _LOTS_DATE_FIELDS:
+            if isinstance(payload[field], str):
+                payload[field] = date.fromisoformat(payload[field])
+        # 同一批裡同一張合約重複出現時，後面那列覆蓋前面 —— 與合約那一層的
+        # 「先出現的當基準」不同是刻意的：這一批之內的重複列沒有誰對誰錯，
+        # 總表後面的列就是比較新的那一筆。
+        # （跟既有資料的衝突是另一回事，那個由 blocked_keys 擋在上面。）
+        wanted[contract.id] = payload
+
+    if not wanted:
+        return
+
+    existing = {
+        row.contract_id: row
+        for row in session.scalars(
+            select(ContractLots).where(ContractLots.contract_id.in_(wanted))
+        ).all()
+    }
+
+    fresh: list[dict[str, Any]] = []
+    for contract_id, payload in wanted.items():
+        current = existing.get(contract_id)
+        if current is None:
+            # 從來沒有手數就不要建列。但既有的列整組變空是「平倉了」，那要照寫
+            # 進去 —— 跳過的話舊手數原封不動留著，手數報表會繼續把一筆已經不
+            # 存在的手數算進去
+            if all(v is None for v in payload.values()):
+                continue
+            fresh.append({"contract_id": contract_id, **payload})
+            continue
+        for field, value in payload.items():
+            setattr(current, field, value)
+
+    if fresh:
+        bulk_insert(session, ContractLots, fresh)
 
 
 def _write_periods(

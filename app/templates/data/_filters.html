@@ -58,8 +58,12 @@
     <label>&nbsp;</label>
     <span class="range">
       <button type="button" data-clear>清除</button>
+      {# export_path 是 None 代表這批資料還不能匯出（例如週表的試算狀態）。
+         直接不給按 —— 按鈕留著卻按不動只會讓人一直試 #}
+      {% if export_path %}
       <a class="button" data-export href="{{ export_path }}?format=xlsx">匯出 Excel</a>
       <a class="button" data-export href="{{ export_path }}?format=csv">匯出 CSV</a>
+      {% endif %}
     </span>
   </div>
 </form>

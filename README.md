@@ -39,8 +39,14 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"   # 填進 FL_SECRE
   --email robert.chen@bksmarkets.com
 ```
 
-`--role` 預設是 `admin`，之後的人請用網頁上的「帳號管理」開。**第二個帳號不是
-可選的**：權責分離不讓上傳資料的人自己確認匯入，只有一個帳號的話按不下去。
+`--role` 預設是 `admin`，之後的人請用網頁上的「帳號管理」開。權責分離不讓上傳
+資料的人自己確認匯入，但 **admin 豁免** —— 一個帳號也跑得完整條流程。
+
+`run.sh` 每次啟動都會先跑 `alembic upgrade head`。但 **`--reload` 只重載 Python
+程式碼，不會重跑那一段** —— 所以開著 server 的期間 git pull 到新的 migration 時，
+程式碼會比資料表新。app 啟動時會檢查版本，落後就直接拒絕啟動並列出差哪幾支，
+不會讓你點到某一頁才爆 `no such column`（`app/schema.py`）。遇到就把 server
+重開一次。
 
 上 server：`./run.sh prod`（綁 127.0.0.1，前面放反向代理），並把 `.env` 的
 `FL_SECURE_COOKIE` 設為 `true`、`FL_DEBUG` 設為 `false`。
@@ -58,8 +64,10 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"   # 填進 FL_SECRE
 
 兩條規則值得單獨記住：
 
-- **權責分離**：上傳批次的人不能自己確認匯入，**admin 也擋**。擋的是流程不是
-  信任。丟棄不擋 —— 丟的是還沒入帳的解析結果，沒有重複入帳的風險。
+- **權責分離**：上傳批次的人不能自己確認匯入，**但 admin 豁免**。admin 本來就
+  能開帳號、改角色、重設別人密碼登入成對方，閘門對他只是形式；財務操作與審核
+  主管繞不過去，對他們是真的。admin 自審時預覽頁會寫明「沒有第二個人看過」。
+  丟棄不擋 —— 丟的是還沒入帳的解析結果，沒有重複入帳的風險。
 - **唯讀不能產出匯出檔**。產檔會寫 `export_record`、在來源列蓋 `export_code`，
   蓋過的列之後會被「排除已匯出」篩掉 —— 那會影響別人下次撈到什麼，不是唯讀。
 
@@ -162,6 +170,11 @@ Turso 每個 statement 是一次網路往返，實測 **92 ms**。五千列的�
 1. **對照設定** → 新增來源格式（代號、csv/xlsx、工作表、標題在第幾列）。
 2. 在該格式下新增欄位對照：來源欄名 → 內部欄位 + 轉換方式。
    - `money` 存成整數 micro-USD，`account_no` 保留前導零，`email` 轉小寫並驗格式。
+   - `decimal_text` 解得出就正規化、解不出原文照存（總表列 86 的匯率是
+     `HKD7.83651`，那是「這列要人工指定匯率」的記號，不是髒資料）。預覽頁會
+     把這種列標出來，但不算錯誤列。
+   - `bonus_day` 是**一欄拆兩欄**：「每月 02 號」→ 號數 2；「出金／平倉／
+     周年(已平倉)」→ 狀態。對照頁上還是只有一個「紅利日」要對。
    - 日期不是 ISO 格式就寫明，例如 `date:%d/%m/%Y`；系統不會猜 03/04 是幾月幾日。
 3. **匯入紀錄** → 選格式、上傳檔案 → 進入欄位對照頁。
 4. 對照頁列出檔案實際的欄位，確認每個內部欄位要從哪一欄讀。**每次匯入都會經過
@@ -196,8 +209,8 @@ Turso 每個 statement 是一次網路往返，實測 **92 ms**。五千列的�
 ## 測試
 
 ```bash
-.venv/bin/pytest                                   # 359 項，跑本機 SQLite，約 14 秒
-FL_TEST_TURSO=1 .venv/bin/pytest tests/test_turso_integration.py   # 5 項，打真實 Turso
+.venv/bin/pytest                                   # 600 項，跑本機 SQLite，約 45 秒
+FL_TEST_TURSO=1 .venv/bin/pytest tests/test_turso_integration.py   # 7 項，打真實 Turso
 ```
 
 日常測試跑本機 SQLite：快，又不吃 Turso 額度。但兩個後端行為確實不同
@@ -207,6 +220,15 @@ FL_TEST_TURSO=1 .venv/bin/pytest tests/test_turso_integration.py   # 5 項，打
 涵蓋金額精度、CSV/Excel 解析（含 cp950、科學記號、空列）、欄位轉換、
 匯入防重（含兩批同檔案搶 commit）、錯誤列保留、批次寫入的 statement 數量、
 原始檔 BLOB 往返、登入與導向安全。
+
+`tests/fixtures/w-project-sample.xlsx` 是 Eda 的總表樣本（姓名、帳號、單號都是
+代號，金額是測試數值）。`tests/test_w_master_import.py` 拿它真的匯一次，釘住的是
+**來源檔的事實**而不是程式行為：紅利日只有四種樣式、係數只有 20 與 18、天數全是
+30、匯率是文字的只有列 86。Eda 的檔變了會先在這裡炸，而不是等報表算出錯的數字。
+
+那一組裡有 5 條 `strict xfail`：總表的 `(買入帳號, 進場日期)` 並不唯一，371 個
+資料列只有 350 個相異身分，而重複的是**不同的錢**。身分模型要怎麼改還沒定案，
+修好之後那幾條會變成 XPASS。
 
 ## 目錄
 

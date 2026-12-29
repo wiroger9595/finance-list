@@ -17,7 +17,7 @@ import csv
 import io
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from openpyxl import Workbook
 
@@ -43,16 +43,48 @@ TARGETS = frozenset({WALLET, TRADING})
 CHANNELS = frozenset({"profit", "usdt", "third_party"})
 DEFAULT_CHANNEL = "profit"
 
-# 金額可以取週表的哪一欄，以及寫進 note 的名稱
+# 金額可以取週表快照的哪一欄，以及寫進 note 的名稱
 AMOUNT_FIELDS = {
     "subtotal": "小計",
-    "mt_debit": "MT扣帳",
     "bonus": "紅利",
-    "bonus_7day": "7 日內紅利",
-    "bonus_3pct": "三趴紅利",
+    "bonus_3pct_third": "3%/3",
+    "bonus_3pct": "業績3%",
     "entry_cost": "進場耗損",
+    "mt_debit": "MT扣帳",
 }
 DEFAULT_AMOUNT_FIELD = "subtotal"
+
+# 這幾欄的快照值是**台幣**，只有 mt_debit 是美元。CRM 的 amount 欄沒有幣別，
+# 台幣數字直接送出去就是差 31 倍入帳，而 CRM 不會擋 —— 所以出檔前一律用那一
+# 列自己的 used_fx_rate 換回美元（2026-12-29 Robert 拍板）。
+#
+# 用那一列自己的匯率而不是另外挑一個：台幣值本來就是拿它乘出來的，除回去是
+# 同一筆錢的還原，不是一次新的換匯。
+TWD_FIELDS = frozenset({"subtotal", "bonus", "bonus_3pct_third", "bonus_3pct", "entry_cost"})
+
+
+class CannotConvert(Exception):
+    """這一列換不回美元。訊息直接顯示給操作者。"""
+
+
+def to_usd_micros(amount_micros: int, *, field: str, fx_rate: str | None) -> int:
+    """快照上的一個金額換成 CRM 要的美元 micros。
+
+    台幣那幾欄在產生快照時已經進位到元（見 weekly._twd），所以除回來最多差
+    半塊台幣，約 0.02 美元 —— 這個誤差是進位造成的，不是換算方式選錯。
+
+    換不回來就丟 CannotConvert，不要回 0 或原值：回原值是 31 倍的錯帳，
+    回 0 會變成一筆 0 元入金，兩個都比停下來糟。
+    """
+    if field not in TWD_FIELDS:
+        return amount_micros
+    try:
+        rate = Decimal((fx_rate or "").strip())
+    except InvalidOperation as exc:
+        raise CannotConvert(f"匯率不是數字：{fx_rate!r}") from exc
+    if rate <= 0:
+        raise CannotConvert(f"匯率不是正數：{fx_rate!r}")
+    return int((Decimal(amount_micros) / rate).to_integral_value(rounding=ROUND_HALF_UP))
 
 
 @dataclass(frozen=True)

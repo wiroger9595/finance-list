@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
@@ -10,6 +11,7 @@ from sqlalchemy import select
 
 from app.auth import DbSession, require_perm
 from app.contracts import IDENTITY_FIELDS, RowStatus
+from app.importing.mapper import SPLIT_FIELD_LABELS, SPLIT_TRANSFORMS
 from app.importing.parser import ParserError, parse_file
 from app.periods import parse_period_from_sheet_name
 from app.importing.service import (
@@ -19,6 +21,7 @@ from app.importing.service import (
     classify_for,
     default_pairs,
     discard_import,
+    void_import,
     DuplicateImport,
     ImportRejected,
     commit_import,
@@ -220,11 +223,22 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
         if (row.get("transform") or "").startswith("money")
     }
     # (key, 顯示文字)：key 是 normalized 的鍵，維持英文 snake_case；
-    # 只有表頭文字換成中文
-    fields = [
-        (row["target_field"], row.get("display_name") or row["target_field"])
-        for row in display
-    ]
+    # 只有表頭文字換成中文。
+    #
+    # 拆欄位的 transform（紅利日）的 target_field 不是 normalized 的鍵，照它取值
+    # 整欄都會畫成「—」—— 審核者是另一個人，按下確認前就只有這張表可以看，
+    # 而那看起來像「來源是空的」。見 mapper.SPLIT_TRANSFORMS。
+    fields = []
+    for row in display:
+        label = row.get("display_name") or row["target_field"]
+        split_targets = SPLIT_TRANSFORMS.get((row.get("transform") or "").partition(":")[0])
+        if split_targets is None:
+            fields.append((row["target_field"], label))
+            continue
+        fields.extend(
+            (f, f"{label}（{SPLIT_FIELD_LABELS[f]}）" if f in SPLIT_FIELD_LABELS else f)
+            for f in split_targets
+        )
 
     records = session.scalars(
         select(RawRecord)
@@ -249,6 +263,33 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
         and from_name != (batch.period_start, batch.period_end)
         else None
     )
+
+    # decimal_text 讓解不出 Decimal 的值照原文進來（總表列 86 的 'HKD7.83651'
+    # 是 Eda 標記「這列要人工指定匯率」的寫法）。進得來是對的，安靜地進來不是
+    # —— 算報表時這些列會被擋住不發，審核者按確認之前就該知道有幾列、是哪幾列。
+    #
+    # 不綁任何專案的欄位名：條件是「這個欄位的 transform 寬容過」，不是「這欄
+    # 叫匯率」。沒有 decimal_text 欄位的 profile 連查都不會查。
+    tolerant_fields = {
+        row["target_field"]: row.get("display_name") or row["target_field"]
+        for row in display
+        if (row.get("transform") or "").partition(":")[0] == "decimal_text"
+    }
+    tolerated: list[tuple[int, str, str]] = []
+    if tolerant_fields:
+        for record in session.scalars(
+            select(RawRecord)
+            .where(RawRecord.batch_id == batch_id)
+            .order_by(RawRecord.source_row_number)
+        ).all():
+            for target, label in tolerant_fields.items():
+                value = record.normalized.get(target)
+                if value is None:
+                    continue
+                try:
+                    Decimal(str(value))
+                except InvalidOperation:
+                    tolerated.append((record.source_row_number, label, str(value)))
 
     by_row: dict[int, object] = {}
     if batch.status == "committed":
@@ -291,6 +332,7 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
             "records": records,
             "decisions": by_row,
             "period_mismatch": period_mismatch,
+            "tolerated": tolerated,
             "counts": counts,
             # 衝突列的勾選框只畫在顯示得出來的那幾列上；超出上限的勾不到，
             # 不講出來操作者會以為自己已經處理完了
@@ -329,6 +371,7 @@ async def commit(
             session,
             batch_id,
             actor=user.username,
+            actor_role=user.role,
             accept_errors=accept_errors is not None,
             overwrite_keys=overwrite_keys,
         )
@@ -352,3 +395,32 @@ async def discard(request: Request, session: DbSession, user: Annotated[User, De
 
     flash(request, f"批次 #{batch_id} 已丟棄。", "info")
     return RedirectResponse("/imports", status_code=303)
+
+
+@router.post("/{batch_id}/void")
+async def void(
+    request: Request,
+    session: DbSession,
+    user: Annotated[User, Depends(require_perm("import.void"))],
+    batch_id: int,
+    reason: Annotated[str, Form()] = "",
+):
+    """作廢已匯入的批次，讓同一個檔能用修好的欄位對照重匯一次。
+
+    資料留著 —— 作廢的是「這次匯入」，不是它寫出來的數字，所以訊息要把這件事
+    講明白，不然操作者會以為按下去資料就回到匯入前。
+    """
+    try:
+        batch = void_import(session, batch_id, actor=user.username, reason=reason)
+    except ImportRejected as exc:
+        flash(request, str(exc), "error")
+        return RedirectResponse(f"/imports/{batch_id}", status_code=303)
+
+    session.commit()
+    flash(
+        request,
+        f"批次 #{batch.id} 已作廢，{batch.filename} 可以重新匯入。"
+        "已經寫進去的資料沒有變動，要更正請重匯一次蓋過去。",
+        "info",
+    )
+    return RedirectResponse(f"/imports/{batch_id}", status_code=303)

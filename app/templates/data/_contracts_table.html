@@ -3,7 +3,8 @@
 <table>
   <thead><tr>
     <th>進場日期</th><th>買入帳號</th><th>賣出帳號</th><th>姓名</th>
-    <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率</th><th>已匯出</th>
+    <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率</th>
+    <th class="num">小計</th><th>已匯出</th><th>發放</th>
   </tr></thead>
   <tbody>
   {% for c in rows %}
@@ -13,8 +14,25 @@
     <td>{{ c.sell_account or '—' }}</td>
     <td>{{ c.client_name or '—' }}</td>
     <td class="num">{% if c.amount_usd is not none %}{{ c.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
-    <td>{{ c.bonus_day or '—' }}</td>
-    <td class="num">{{ c.fx_rate or '—' }}</td>
+    {# 號數存整數，這裡還原成來源檔的寫法；沒有號數就是出金／平倉那一類 #}
+    <td>
+      {%- if c.bonus_day_of_month is not none -%}
+      每月 {{ '%02d' % c.bonus_day_of_month }} 號
+      {%- elif c.bonus_status -%}
+      {{ c.bonus_status }}
+      {%- else -%}<span class="null">—</span>{%- endif -%}
+    </td>
+    {# 人工指定的匯率蓋過檔案的值，但原文要留著 —— 列 86 的 HKD7.83651 是
+       Eda 標記「這列要人工指定」的寫法，不是髒資料 #}
+    <td class="num">
+      {%- if c.override_fx_rate -%}
+      {{ c.override_fx_rate }}<div class="hint">檔案原文 {{ c.fx_rate or '—' }}</div>
+      {%- else -%}{{ c.fx_rate or '—' }}{%- endif -%}
+      {%- if c.override_rate_coefficient -%}
+      <div class="hint">係數 {{ c.override_rate_coefficient }}（檔案 {{ c.rate_coefficient or '—' }}）</div>
+      {%- endif -%}
+    </td>
+    <td class="num">{% if c.subtotal is not none %}{{ c.subtotal | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
     {# 編號在上（對得回 /exports），檔名在下（對得回手上那個檔） #}
     <td class="mono">
       {%- set seen = exported_map.get(c.id) -%}
@@ -22,9 +40,11 @@
       {{ seen[0] }}<div class="hint">{{ seen[1] }}</div>
       {%- else -%}<span class="not-exported">尚未匯出</span>{%- endif -%}
     </td>
+    {# 帶著帳號跳去週表：看這張合約這一期（或最近產生的那一期）發了多少 #}
+    <td><a href="/periods?q={{ c.buy_account }}">發放</a></td>
   </tr>
   {% else %}
-  <tr><td colspan="8" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
+  <tr><td colspan="10" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>

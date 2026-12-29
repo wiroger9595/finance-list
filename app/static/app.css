@@ -93,7 +93,17 @@ button[disabled] { opacity: .45; cursor: not-allowed; }
 .empty { color: var(--muted); text-align: center; padding: 24px; }
 .null { color: var(--muted); }
 .bad { color: var(--bad); }
+/* 資料表包在這裡面橫向捲動。
+   table 預設 width:100%，那會讓它永遠塞得進容器 —— 於是 overflow-x 永遠不
+   觸發，欄位改用「擠」的。週表有 14 欄，擠到最後「每月 14 號」會斷成四行、
+   「尚未匯出」直著排。所以這裡面的表格改成 max-content：寬度不夠就捲。 */
 .scroll { overflow-x: auto; }
+.scroll > table { width: max-content; min-width: 100%; }
+/* 一格不逐字斷行。hint 是 block，照樣會換到第二行 */
+.scroll > table th, .scroll > table td { white-space: nowrap; }
+/* 自由文字（備註、附註）例外 —— 它們可以長到幾百字，整欄 nowrap 會把表撐到
+   捲不完。.ellipsis 自己帶 max-width 與省略號，維持原本行為 */
+.scroll > table td.ellipsis { max-width: 280px; }
 code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; }
 code.hash { color: var(--muted); word-break: break-all; }
 

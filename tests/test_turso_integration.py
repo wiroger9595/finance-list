@@ -179,3 +179,63 @@ def test_discard_cascades_on_turso(turso_session, profile):
     assert turso_session.scalars(
         select(RawRecord).where(RawRecord.batch_id == batch_id)
     ).all() == []
+
+
+# ─── 重建表的 DDL 在 libsql 上跑得過（spec 2026-12-28 §5）──────────────────
+
+def test_drop_and_recreate_a_table_survives_non_transactional_ddl(turso_session):
+    """migration 8cca9d8b7462 把 contract 整張 DROP 掉再 CREATE 回來。
+
+    README 寫明 libsql 的 DDL 不在交易裡 —— 本機 SQLite 過不代表 Turso 過，
+    而那支 migration 跑一半失敗會留下一張不存在的 contract。這裡在用完就丟的
+    表上把同一串動作走一遍：建表、塞一列、整張丟掉、重建、補索引。
+
+    不對正式 DB 跑真的 migration：那會真的把 contract 砍掉。
+    """
+    name = f"_it_rebuild_{uuid.uuid4().hex[:8]}"
+    try:
+        turso_session.execute(text(
+            f"create table {name} (id integer primary key, note text)"
+        ))
+        turso_session.execute(text(f"insert into {name} (note) values ('before')"))
+        turso_session.commit()
+        assert turso_session.execute(text(f"select note from {name}")).scalar() == "before"
+
+        turso_session.execute(text(f"drop table {name}"))
+        turso_session.execute(text(
+            f"create table {name} (id integer primary key, note text, extra text)"
+        ))
+        turso_session.execute(text(f"create index ix_{name}_note on {name} (note)"))
+        turso_session.commit()
+
+        # 新欄位在、舊資料不在 —— 正是 DROP + CREATE 該有的結果
+        turso_session.execute(text(f"insert into {name} (note, extra) values ('after', 'x')"))
+        turso_session.commit()
+        rows = turso_session.execute(text(f"select note, extra from {name}")).all()
+        assert rows == [("after", "x")]
+    finally:
+        turso_session.rollback()
+        turso_session.execute(text(f"drop table if exists {name}"))
+        turso_session.commit()
+
+
+def test_decimal_text_round_trips_through_turso(turso_session):
+    """手數與匯率存 Decimal 原文字串，不能被 libsql 轉成數字。
+
+    `-2.5` 變成 -2.5 浮點、`33.100` 掉成 `33.1`、`HKD7.83651` 被吃掉，
+    三種都會讓金額或分組錯掉而且不報錯。
+    """
+    name = f"_it_text_{uuid.uuid4().hex[:8]}"
+    values = ("-2.5", "0.03", "33.100", "HKD7.83651", "19.98")
+    try:
+        turso_session.execute(text(f"create table {name} (v text)"))
+        for v in values:
+            turso_session.execute(text(f"insert into {name} (v) values (:v)"), {"v": v})
+        turso_session.commit()
+        got = [r[0] for r in turso_session.execute(text(f"select v from {name}")).all()]
+        assert got == list(values)
+        assert all(isinstance(v, str) for v in got)
+    finally:
+        turso_session.rollback()
+        turso_session.execute(text(f"drop table if exists {name}"))
+        turso_session.commit()

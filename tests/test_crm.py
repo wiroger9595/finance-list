@@ -6,6 +6,7 @@ from datetime import date
 import openpyxl
 import pytest
 
+from app import crm
 from app.crm import (
     CSV_COLUMNS,
     DEFAULT_CHANNEL,
@@ -140,3 +141,33 @@ def test_xlsx_mirrors_the_csv_columns():
     assert [c.value for c in ws[1]] == list(CSV_COLUMNS)
     # 金額維持文字，與 CSV 完全一致
     assert ws.cell(row=2, column=5).value == "1200.00"
+
+
+# ─── 台幣欄位換回美元（2026-12-29 Robert 拍板）──────────────────────────
+
+def test_a_twd_column_is_converted_with_the_row_s_own_rate():
+    """NT$4,699 ÷ 31.325 = US$150.01。用那一列自己的匯率，不是另外挑一個。"""
+    assert crm.to_usd_micros(4_699_000_000, field="subtotal", fx_rate="31.325") == 150_007_981
+
+
+def test_the_usd_column_is_left_alone():
+    """MT扣帳本來就是美元，再除一次匯率就是少發 31 倍。"""
+    assert crm.to_usd_micros(150_000_000, field="mt_debit", fx_rate="31.325") == 150_000_000
+
+
+def test_a_negative_amount_keeps_its_sign():
+    """扣回也要換 —— 方向是 from_amount 的事，這裡只管幣別。"""
+    assert crm.to_usd_micros(-5_000_000_000, field="subtotal", fx_rate="32.19") == -155_327_742
+
+
+def test_a_missing_rate_refuses_instead_of_guessing():
+    """換不回來就停下來：回原值是 31 倍的錯帳，回 0 是一筆 0 元入金。"""
+    for bad in (None, "", "   ", "abc", "0", "-1"):
+        with pytest.raises(crm.CannotConvert):
+            crm.to_usd_micros(1_000_000, field="subtotal", fx_rate=bad)
+
+
+def test_every_amount_field_is_either_twd_or_usd():
+    """新增金額欄時忘了歸類，就會有一欄默默照台幣數字送出去。"""
+    assert crm.TWD_FIELDS < set(crm.AMOUNT_FIELDS)
+    assert set(crm.AMOUNT_FIELDS) - crm.TWD_FIELDS == {"mt_debit"}

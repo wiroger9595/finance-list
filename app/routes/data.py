@@ -3,27 +3,30 @@
 跟 /imports 的預覽頁是兩回事 —— 那邊看的是「還沒確認的某一批」，這裡看的是
 「已經收進來的全部資料」，跨批次。
 
-篩選條件由 CONTRACT_FILTERS / PERIOD_FILTERS 這兩份欄位定義產生 —— 加一個
+篩選條件由 CONTRACT_FILTERS / WEEKLY_FILTERS 這兩份欄位定義產生 —— 加一個
 欄位就多一個控制項，模板不用動。條件的比對只在後端做一次：前端的即時篩選是
 把條件送回來重畫表格，不是自己再寫一套比對。
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse, Response
-from sqlalchemy import select
+from sqlalchemy import and_, case, or_, select
 from sqlalchemy.orm import joinedload
 
-from app import crm, exports
+from app import crm, exports, weekly, weekly_reports
+from app import periods as period_rules
 from app.auth import DbSession, require_perm
 from app.exporting import to_csv, to_xlsx
 from app.money import format_usd
-from app.models import BonusPeriod, Contract, User
-from app.table_filters import FilterField, apply_filters, parse_values
+from app.models import Contract, User, WeeklyPayout
+from app.table_filters import FilterField, apply_filters, filter_rows, parse_values
 from app.web import flash, render
 
 router = APIRouter()
@@ -33,23 +36,27 @@ LIST_LIMIT = 500
 # 匯出不受畫面上限限制 —— 匯出的目的就是把全部帶走
 EXPORT_LIMIT = 50_000
 
+# 匯出帶齊總表的每一欄。畫面上只放得下 9 欄，放不下的要在這裡找得到 ——
+# 順序照來源檔的 A～Z，對照原檔時一眼就看得出哪一欄對哪一欄。
 CONTRACT_COLUMNS = [
     ("trade_date", "進場日期"), ("buy_account", "買入帳號"), ("sell_account", "賣出帳號"),
-    ("client_name", "姓名"), ("amount_usd", "金額(US$)"), ("fx_rate", "匯率"),
+    ("client_name", "姓名"), ("amount_usd", "金額(US$)"),
+    ("bonus_day_of_month", "紅利日號數"), ("bonus_status", "狀態"),
+    ("fx_rate", "匯率"), ("rate_coefficient", "係數"), ("bonus_days", "天數"),
+    ("bonus", "紅利"), ("bonus_3pct", "0.03"), ("bonus_3pct_third", "3%/3"),
+    ("entry_cost", "進場耗損"), ("subtotal", "小計"), ("amount_twd", "台幣金額"),
+    ("receipt_note", "附註"), ("doc_no", "單號"), ("remark", "備註"),
+    ("override_fx_rate", "人工指定匯率"), ("override_rate_coefficient", "人工指定係數"),
+    ("override_reason", "人工指定原因"),
+    # 工作表名稱只說「這一組出過沒」，這兩欄說「出在哪一份」—— 拿著手上那個
+    # 檔回頭查是哪一批時靠它。出過好幾次的寫最近一次（見 exported_lookup）。
+    ("export_code", "匯出編號"), ("export_file_name", "匯出檔名"),
 ]
-CONTRACT_MONEY = {"amount_usd"}
-
-PERIOD_COLUMNS = [
-    ("period_start", "期間起"), ("period_end", "期間迄"), ("trade_date", "進場日期"),
-    ("buy_account", "買入帳號"), ("client_name", "姓名"), ("amount_usd", "金額(US$)"),
-    ("bonus", "紅利"), ("bonus_7day", "7 日內紅利"), ("bonus_3pct", "三趴紅利"),
-    ("entry_cost", "進場耗損"), ("subtotal", "小計"), ("mt_debit", "MT扣帳"),
-]
-PERIOD_MONEY = {"amount_usd", "bonus", "bonus_7day", "bonus_3pct",
-                "entry_cost", "subtotal", "mt_debit"}
+CONTRACT_MONEY = {"amount_usd", "bonus", "bonus_3pct", "bonus_3pct_third",
+                  "entry_cost", "subtotal", "amount_twd"}
 
 # 匯出狀態。兩頁都有，但各自解析到自己那張表的 export_file_name ——
-# 週表的 models 是 (BonusPeriod, Contract)，先找到的是 BonusPeriod 的那一欄。
+# 週表的 models 是 (WeeklyPayout, Contract)，先找到的是 WeeklyPayout 的那一欄。
 EXPORTED_YES, EXPORTED_NO = "yes", "no"
 
 # 匯出狀態。條件自己組（kind="custom"）：「出過沒」要看 export_line，而且要
@@ -67,16 +74,23 @@ _SHARED_FILTERS = [
     FilterField("trade_date", "進場日期", "date_range", ("trade_date",)),
     FilterField("amount_usd", "金額(US$)", "money_range", ("amount_usd",)),
     FilterField("fx_rate", "匯率", "number_range", ("fx_rate",)),
-    FilterField("bonus_day", "紅利日", "select", ("bonus_day",)),
+    FilterField("bonus_day_of_month", "紅利日", "select", ("bonus_day_of_month",)),
+    FilterField("bonus_status", "狀態", "select", ("bonus_status",)),
 ]
 
 CONTRACT_FILTERS = _SHARED_FILTERS + [EXPORTED_FILTER]
 
+# 系統從總表算出來的那張表。沒有「期間」這個下拉 —— 期間由頁面上方的起訖
+# 日期決定，再放一個就是兩個控制項搶同一件事。
 # 選「尚未匯出」之後再匯出，出過的那些就自動不會再出現在檔裡
-PERIOD_FILTERS = _SHARED_FILTERS + [
-    FilterField("period_start", "期間", "select", ("period_start",)),
-    FilterField("bonus", "紅利", "money_range", ("bonus",)),
-    FilterField("subtotal", "小計", "money_range", ("subtotal",)),
+WEEKLY_FILTERS = [
+    # 排在最前面：週表最常用的日期是發放日，不是合約什麼時候進場的。
+    # 上面那兩個日期決定「看哪一段」，這一個在那一段裡再縮小（例如只看三天）。
+    FilterField("payout_date", "發放日", "date_range", ("payout_date",)),
+] + _SHARED_FILTERS + [
+    FilterField("bonus", "紅利(NT$)", "money_range", ("bonus",)),
+    FilterField("subtotal", "小計(NT$)", "money_range", ("subtotal",)),
+    FilterField("mt_debit", "MT扣帳(US$)", "money_range", ("mt_debit",)),
     EXPORTED_FILTER,
 ]
 
@@ -143,15 +157,190 @@ def _filter_values(raw) -> dict[str, str]:
     return {key: value for key, value in raw.items() if key not in skip}
 
 
-def _bonus_day_options(session) -> list[str]:
-    return list(
-        session.scalars(select(Contract.bonus_day).distinct().order_by(Contract.bonus_day)).all()
-    )
+def _bonus_day_options(session) -> dict[str, list]:
+    """紅利日與狀態兩個下拉的選項。
+
+    號數是整數欄，order_by 就是數字序 —— 不會再有「每月 2 號」排在「每月 14 號」
+    後面的問題。兩個下拉都濾掉 null：那代表「這一列是另一種」，不是一個可選值。
+    """
+    days = session.scalars(
+        select(Contract.bonus_day_of_month).distinct()
+        .where(Contract.bonus_day_of_month.is_not(None))
+        .order_by(Contract.bonus_day_of_month)
+    ).all()
+    statuses = session.scalars(
+        select(Contract.bonus_status).distinct()
+        .where(Contract.bonus_status.is_not(None))
+        .order_by(Contract.bonus_status)
+    ).all()
+    return {"bonus_day_of_month": list(days), "bonus_status": list(statuses)}
+
+
+def _as_date(raw: str | None) -> date | None:
+    """讀不出來回 None（不是錯誤）—— 網址被手改過不該整頁壞掉。"""
+    try:
+        return date.fromisoformat(raw) if raw else None
+    except ValueError:
+        return None
 
 
 def _table_template(request: Request, full: str, partial: str) -> str:
     """即時篩選只要表格那一塊，整頁重畫會讓游標跳掉。"""
     return partial if "partial" in request.query_params else full
+
+
+def _chosen_period(session, raw) -> tuple[date, date]:
+    """要看哪一段期間的（起日, 迄日）。
+
+    起訖兩個都由網址帶，兩個都照填的用 —— 預設的一期是週六～週五，但補算、
+    對帳時會想看跨兩週或只看三天，固定成七天就只能回去改網址。
+    只填起日就自動補成七天；兩個都沒填時，看最近產生過的那一期，一期都還沒
+    產生就停在本期，讓「產生週表…」按下去就有東西可算。
+    """
+    start = _as_date(raw.get("period"))
+    if start is None:
+        done = weekly_reports.periods(session)
+        return done[0] if done else period_rules.week_period(datetime.now(timezone.utc))
+
+    end = _as_date(raw.get("period_end"))
+    # 迄日早於起日等於沒填 —— 擋住會讓人卡在改日期的中途改不動
+    if end is not None and end >= start:
+        return start, end
+    # 只給起日時，產生過的那一期用它自己的迄日（可能不是七天），其餘補成一期
+    existing = weekly_reports.latest(session, start)
+    return start, existing.period_end if existing else start + timedelta(days=6)
+
+
+@dataclass(frozen=True)
+class _Estimate:
+    """從總表現算出來的一列，還沒存成快照。
+
+    欄位名刻意跟 WeeklyPayout 一模一樣 —— 模板、篩選、合計都不必分辨自己手上
+    拿到的是哪一種列。
+
+    id 是 None：試算的列從來沒被匯出過，所以 exported_map.get(None) 回「尚未
+    匯出」正好是對的答案，不是碰巧。
+    """
+
+    id: None
+    contract: Contract
+    section: str
+    payout_date: date
+    bonus: int | None
+    bonus_3pct: int | None
+    bonus_3pct_third: int | None
+    entry_cost: int | None
+    subtotal: int | None
+    mt_debit: int | None
+    used_fx_rate: str | None
+    used_rate_coefficient: str | None
+    report_id: None = None
+
+
+def _estimate_rows(session, period_start: date, period_end: date) -> list[_Estimate]:
+    """這一段還沒產生快照時，直接從 contract 算出來給人看。
+
+    走的是 /periods/generate 預覽用的同一支產生器（weekly.generate），所以
+    畫面上看到的就是按下「產生週表…」會寫進去的那些數字。
+
+    **不寫任何東西。** 要定案得走 /periods/generate 的 POST —— 這裡自動存檔
+    的話，光是開個頁面就會產生一份快照，而快照是「已發放的錢」的憑據。
+    """
+    report = weekly.generate(
+        weekly_reports.source_rows(session),
+        period_start=period_start,
+        period_end=period_end,
+    )
+    if not report.lines:
+        return []
+    contracts = {
+        c.id: c
+        for c in session.scalars(
+            select(Contract).where(Contract.id.in_({line.key for line in report.lines}))
+        )
+    }
+    # 排序跟 _weekly_query 的 order_by 對齊 —— 同一個畫面換個狀態就重排，
+    # 看的人會以為資料變了。兩段 sort 靠 Python 的穩定排序疊出
+    # (區塊, 發放日, 進場日 desc)
+    report.lines.sort(key=lambda line: contracts[line.key].trade_date
+                      if line.key in contracts else date.min, reverse=True)
+    report.lines.sort(key=lambda line: (line.section == weekly.PERF3, line.payout_date))
+    return [
+        _Estimate(
+            id=None,
+            contract=contracts[line.key],
+            section=line.section,
+            payout_date=line.payout_date,
+            bonus=line.bonus,
+            bonus_3pct=line.bonus_3pct,
+            bonus_3pct_third=line.bonus_3pct_third,
+            entry_cost=line.entry_cost,
+            subtotal=line.subtotal,
+            mt_debit=line.mt_debit,
+            used_fx_rate=line.used_fx_rate,
+            used_rate_coefficient=line.used_rate_coefficient,
+        )
+        for line in report.lines
+        if line.key in contracts
+    ]
+
+
+def _payout_date_outside(values, period_start: date, period_end: date) -> dict[str, str]:
+    """發放日區間整個落在期間之外時的提示。
+
+    兩個條件是 AND，所以這種組合必然是空的 —— 而空白畫面不講原因就像壞掉。
+    table_filters 的開頭已經立了這條規矩：沒生效一定要講出來，否則使用者會
+    以為自己篩過了。
+
+    只在「完全沒有交集」時講。部分重疊是正常用法（在這一段裡只看三天），
+    那種情況出現警告只會變成每次都要忽略的雜訊。
+    """
+    low, high = values.get("payout_date.from"), values.get("payout_date.to")
+    hint = f"這個範圍不在上面選的期間裡（{period_start} ～ {period_end}）"
+    if low is not None and low > period_end:
+        return {"payout_date.from": hint}
+    if high is not None and high < period_start:
+        return {"payout_date.to": hint}
+    return {}
+
+
+def _weekly_query(raw, period_start: date, period_end: date, amount_field: str):
+    """發放日落在起訖之間的快照列，加上篩選列的條件。
+
+    按發放日而不是按快照的 period_start 篩：畫面上那兩個日期問的是「這段期間
+    要發哪些錢」，而一段期間可能橫跨好幾份快照（補算舊的那幾期就是這樣）。
+    照 period_start 比對的話，選 12/01～12/31 會因為沒有一份快照剛好從 12/01
+    開始而整張表空白 —— 日期選得到卻篩不出東西，比選不到更難理解。
+
+    列表、匯出與即時篩選共用同一份條件，不會有「畫面跟匯出對不起來」。
+    """
+    values, errors = parse_values(WEEKLY_FILTERS, raw)
+    errors.update(_payout_date_outside(values, period_start, period_end))
+    stmt = (
+        select(WeeklyPayout)
+        .join(Contract, WeeklyPayout.contract_id == Contract.id)
+        # 一次把合約撈進來：快照上只有金額，看不出是誰的
+        .options(joinedload(WeeklyPayout.contract))
+        # 一律按發放日切，業績列也一樣 —— 它那個日期是「進場滿 7 天」那一天，
+        # 本來就落在本期內。這裡一度為業績列開過特例（當時它放的是入金日），
+        # 連同那個決定一起收回了，見 weekly._perf3_line。
+        .where(WeeklyPayout.payout_date.between(period_start, period_end))
+    )
+    stmt = apply_filters(stmt, WEEKLY_FILTERS, values, (WeeklyPayout, Contract))
+    stmt = _apply_exported(
+        stmt, values, WeeklyPayout.id,
+        source_kind=exports.WEEKLY, amount_field=amount_field,
+    )
+    # 紅利區在上、業績3% 區在下，照 Eda 的週報表排（她那張表就是兩區，各有
+    # 各的小計）。不分區的話業績列會依日期浮到最前面 —— 它的日期是入金日、
+    # 落在本期之前，夾在紅利列中間看起來就像跑錯地方。
+    order = stmt.order_by(
+        case((WeeklyPayout.section == weekly.PERF3, 1), else_=0),
+        WeeklyPayout.payout_date,
+        Contract.trade_date.desc(),
+    )
+    return order, errors
+
 
 
 def _contracts_query(raw):
@@ -172,7 +361,7 @@ async def list_contracts(request: Request, session: DbSession, user: Annotated[U
     context = {
         "rows": rows, "fields": CONTRACT_FILTERS, "errors": errors,
         "values": dict(request.query_params),
-        "options": {"bonus_day": _bonus_day_options(session)},
+        "options": _bonus_day_options(session),
         "limit": LIST_LIMIT, "truncated": len(rows) == LIST_LIMIT,
         "export_path": "/contracts/export", "user": user,
         "exported_map": exports.exported_lookup(
@@ -230,13 +419,36 @@ def _display_cell(value, key: str, money_fields: set[str]):
     return format_usd(value) if key in money_fields else value
 
 
-def _contract_rows(rows) -> list[dict]:
+def _contract_rows(rows, *, exported: dict[int, tuple[str, str]]) -> list[dict]:
+    """匯出要用的列。
+
+    exported 是 exported_lookup 的結果（{列 id: (匯出編號, 檔名)}），分組的旗標
+    與檔案裡那兩欄都從它推出來 —— 一個真相來源，不會有「標了 exported 卻查不到
+    是哪一份」這種自相矛盾。作廢的匯出它本來就排除掉了，所以作廢之後兩邊會一起
+    變回「沒出過」。
+
+    沒有預設值是刻意的：漏傳的話整份檔會標成「沒出過」，而那正是操作者拿來判斷
+    「這些是新的錢」的依據 —— 錯得安靜，又剛好錯在要緊的方向。
+    """
     return [
         {
+            # 不在 CONTRACT_COLUMNS 裡，所以不會印成格子；exporting 拿它分工作表
+            "exported": c.id in exported,
+            "export_code": exported.get(c.id, (None, None))[0],
+            "export_file_name": exported.get(c.id, (None, None))[1],
             "trade_date": c.trade_date, "buy_account": c.buy_account,
             "sell_account": c.sell_account, "client_name": c.client_name,
-            "amount_usd": c.amount_usd, "fx_rate": c.fx_rate,
-            "bonus_day": c.bonus_day,
+            "amount_usd": c.amount_usd,
+            "bonus_day_of_month": c.bonus_day_of_month, "bonus_status": c.bonus_status,
+            "fx_rate": c.fx_rate, "rate_coefficient": c.rate_coefficient,
+            "bonus_days": c.bonus_days,
+            "bonus": c.bonus, "bonus_3pct": c.bonus_3pct,
+            "bonus_3pct_third": c.bonus_3pct_third, "entry_cost": c.entry_cost,
+            "subtotal": c.subtotal, "amount_twd": c.amount_twd,
+            "receipt_note": c.receipt_note, "doc_no": c.doc_no, "remark": c.remark,
+            "override_fx_rate": c.override_fx_rate,
+            "override_rate_coefficient": c.override_rate_coefficient,
+            "override_reason": c.override_reason,
         }
         for c in rows
     ]
@@ -291,7 +503,7 @@ async def preview_contracts_export(
             # 確認頁的用途就是讓人核對金額，這一欄印錯等於整個關卡失效
             "preview_rows": [
                 [_display_cell(row.get(key), key, CONTRACT_MONEY) for key, _ in CONTRACT_COLUMNS]
-                for row in _contract_rows(rows[:20])
+                for row in _contract_rows(rows[:20], exported=seen)
             ],
             "row_count": len(rows),
             "problems": [],
@@ -326,10 +538,16 @@ async def export_contracts(
     if _changed_since_preview(request, expected_rows, len(rows)):
         return RedirectResponse(_query_url(request, "/contracts/export"), status_code=303)
 
+    # 這次之前出過的那些。查詢必須在 record_lines 之前 —— 跑在後面的話這一批
+    # 剛被登記進去，整份檔就會標成 exported
+    seen = exports.exported_lookup(
+        session, source_kind=exports.CONTRACT, source_ids=[c.id for c in rows]
+    )
+    payload = _contract_rows(rows, exported=seen)
     body = (
-        to_xlsx(_contract_rows(rows), CONTRACT_COLUMNS, CONTRACT_MONEY)
+        to_xlsx(payload, CONTRACT_COLUMNS, CONTRACT_MONEY)
         if format == "xlsx"
-        else to_csv(_contract_rows(rows), CONTRACT_COLUMNS, CONTRACT_MONEY)
+        else to_csv(payload, CONTRACT_COLUMNS, CONTRACT_MONEY)
     )
     try:
         record = exports.record_export(
@@ -360,64 +578,63 @@ async def export_contracts(
     return _download(body, fmt=format, file_name=record.file_name)
 
 
-def _periods_query(raw, amount_field: str):
-    """amount_field 由呼叫端給，不在這裡從 raw 撈。
-
-    POST /periods/export 的金額欄來自表單，查詢字串裡那個只是畫面帶過來的
-    副本 —— 在這裡自己讀 raw 的話，兩邊不一致時會變成「用 A 欄篩掉已匯出、
-    卻匯出 B 欄的錢」，而篩掉的那些列正是最不該漏發的。
-    """
-    values, errors = parse_values(PERIOD_FILTERS, raw)
-    stmt = (
-        select(BonusPeriod)
-        .join(Contract, BonusPeriod.contract_id == Contract.id)
-        # 一次把合約撈進來：期間發放本身只有金額，看不出是誰的
-        .options(joinedload(BonusPeriod.contract))
-    )
-    stmt = apply_filters(stmt, PERIOD_FILTERS, values, (BonusPeriod, Contract))
-    stmt = _apply_exported(
-        stmt, values, BonusPeriod.id,
-        source_kind=exports.PERIOD, amount_field=amount_field,
-    )
-    return stmt.order_by(BonusPeriod.period_start.desc(), Contract.trade_date.desc()), errors
-
-
 @router.get("/periods")
 async def list_periods(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("data.view"))]):
-    stmt, errors = _periods_query(
-        request.query_params, _chosen_amount_field(request.query_params)
-    )
+    """系統從總表算出來的發放。
+
+    這一頁只有一張表。Eda 的週表工作表匯進來的那一份（bonus_period）不再
+    並排顯示 —— 兩張來源不同的表擺在一起，對帳時分得清，但平常看的人會不
+    確定「要發的錢」是哪一張，而那個不確定比對帳方便更貴。
+    """
+    amount_field = _chosen_amount_field(request.query_params)
+    chosen, chosen_end = _chosen_period(session, request.query_params)
+    stmt, errors = _weekly_query(request.query_params, chosen, chosen_end, amount_field)
     rows = session.scalars(stmt.limit(LIST_LIMIT)).all()
-    context = {
-        "rows": rows, "fields": PERIOD_FILTERS, "errors": errors,
-        # 預設值先填進 values，模板才選得到 —— macro 是 {% from %} 匯入的，
-        # 看不到頁面的 context，傳 default_amount_field 進去永遠是 Undefined
-        "values": {
-            **dict(request.query_params),
-            "amount_field": request.query_params.get("amount_field")
-                            or crm.DEFAULT_AMOUNT_FIELD,
-        },
-        "options": {
-            "period_start": session.scalars(
-                select(BonusPeriod.period_start).distinct()
-                .order_by(BonusPeriod.period_start.desc())
-            ).all(),
-            "bonus_day": _bonus_day_options(session),
-        },
-        "limit": LIST_LIMIT, "truncated": len(rows) == LIST_LIMIT,
-        "export_path": "/periods/export", "user": user,
-        # 「出過沒」是針對目前選的金額欄問的，換一個金額欄答案就不一樣
-        "exported_map": exports.exported_lookup(
-            session, source_kind=exports.PERIOD, source_ids=[r.id for r in rows],
-            amount_field=_chosen_amount_field(request.query_params),
-        ),
-        "amount_fields": list(crm.AMOUNT_FIELDS.items()),
-        "default_amount_field": crm.DEFAULT_AMOUNT_FIELD,
-    }
+
+    # 這一段還沒產生過快照 → 直接從 contract 算出來給人看。
+    #
+    # 不這麼做的話，沒按過「產生週表…」的期間一律是空白 —— 而總表裡明明就
+    # 有那些合約。快照要保護的是「已經發出去的錢不跟著總表變動」，不是「還沒
+    # 算過的期間不准看」。
+    estimated = not rows
+    if estimated:
+        values, _ = parse_values(WEEKLY_FILTERS, request.query_params)
+        rows = filter_rows(_estimate_rows(session, chosen, chosen_end),
+                           WEEKLY_FILTERS, values)[:LIST_LIMIT]
+
+    # 這段期間的列可能來自好幾份快照（補算舊期間時就會）。表頭要講出是哪幾份、
+    # 誰產生的，否則看到的數字出處不明
+    reports = weekly_reports.by_ids(session, {r.report_id for r in rows})
     return render(
         request,
-        _table_template(request, "data/periods.html", "data/_periods_table.html"),
-        context,
+        _table_template(request, "data/periods.html", "data/_weekly_table.html"),
+        {
+            "user": user,
+            "weekly_rows": rows, "fields": WEEKLY_FILTERS, "errors": errors,
+            # 預設值先填進 values，模板才選得到 —— macro 是 {% from %} 匯入的，
+            # 看不到頁面的 context，傳 default_amount_field 進去永遠是 Undefined
+            "values": {
+                **dict(request.query_params),
+                "amount_field": amount_field,
+            },
+            "options": _bonus_day_options(session),
+            "limit": LIST_LIMIT, "truncated": len(rows) == LIST_LIMIT,
+            "export_path": "/periods/export",
+            "amount_fields": list(crm.AMOUNT_FIELDS.items()),
+            "default_amount_field": crm.DEFAULT_AMOUNT_FIELD,
+            "twd_fields": crm.TWD_FIELDS,
+            # 「出過沒」是針對目前選的金額欄問的，換一個金額欄答案就不一樣
+            "exported_map": exports.exported_lookup(
+                session, source_kind=exports.WEEKLY,
+                source_ids=[r.id for r in rows], amount_field=amount_field,
+            ),
+            # 這些數字是現算的、還沒定案 —— 畫面要標出來，而且不給匯出
+            "estimated": estimated,
+            "weekly_period": chosen,
+            "weekly_period_end": chosen_end,
+            "weekly_reports": reports,
+            "weekly_subtotal": sum(r.subtotal or 0 for r in rows),
+        },
     )
 
 
@@ -449,22 +666,57 @@ def _prepare(request: Request, session, *, format: str, amount_field: str):
         flash(request, f"不支援的金額欄位「{amount_field}」。", "error")
         raise _Rejected
 
-    stmt, _ = _periods_query(request.query_params, amount_field)
+    chosen, chosen_end = _chosen_period(session, request.query_params)
+    stmt, _ = _weekly_query(request.query_params, chosen, chosen_end, amount_field)
     rows = session.scalars(stmt.limit(EXPORT_LIMIT)).all()
+    if not rows and _estimate_rows(session, chosen, chosen_end):
+        # 畫面上那一段是試算，匯出按鈕已經拿掉了 —— 但網址打得進來，所以這裡
+        # 也要擋。沒定案的數字變成檔案流出去，之後對不回任何一份快照。
+        flash(
+            request,
+            f"{chosen} ～ {chosen_end} 還沒有產生過快照，畫面上是試算結果，不能匯出。"
+            "請先用「產生週表…」定案。",
+            "error",
+        )
+        raise _Rejected
 
     # 金額是空的或 0 就不是一筆出入金，不該產生一列 amount=0 再讓驗證去擋它。
     # 來源列要留著：匯出成功後要回頭在每一列蓋上「出現在哪一份檔」。
-    exported = [row for row in rows if getattr(row, amount_field)]
-    movements = [
-        crm.from_amount(
-            amount_micros=getattr(row, amount_field),
-            account_number=row.contract.buy_account,
-            period_start=row.period_start,
-            period_end=row.period_end,
-            field=amount_field,
+    exported, movements, unconvertible = [], [], []
+    for row in rows:
+        amount = getattr(row, amount_field)
+        if not amount:
+            continue
+        try:
+            # 小計那幾欄的快照值是台幣，CRM 收的是美元（見 crm.TWD_FIELDS）
+            usd = crm.to_usd_micros(
+                amount, field=amount_field, fx_rate=row.used_fx_rate
+            )
+        except crm.CannotConvert as exc:
+            unconvertible.append((row, str(exc)))
+            continue
+        exported.append(row)
+        movements.append(
+            crm.from_amount(
+                amount_micros=usd,
+                account_number=row.contract.buy_account,
+                period_start=row.period_start,
+                period_end=row.period_end,
+                field=amount_field,
+            )
         )
-        for row in exported
-    ]
+
+    # 換不回美元的列一律擋整批。少發是看得見的，用錯幣別送出去不是 ——
+    # 31 倍的入帳在 CRM 那邊長得跟正常的一樣
+    if unconvertible:
+        flash(
+            request,
+            f"有 {len(unconvertible)} 列的匯率換不回美元，已取消匯出。",
+            "error",
+        )
+        for row, why in unconvertible[:10]:
+            flash(request, f"{row.contract.buy_account}　{row.payout_date}：{why}", "error")
+        raise _Rejected
 
     if not movements:
         label = crm.AMOUNT_FIELDS[amount_field]
@@ -496,7 +748,7 @@ async def preview_export(
     # 先前已經出過的列（同一個金額欄）。擋不住重複上傳 CRM，但按下確認之前
     # 至少看得到
     seen = exports.exported_lookup(
-        session, source_kind=exports.PERIOD,
+        session, source_kind=exports.WEEKLY,
         source_ids=[row.id for row in exported], amount_field=amount_field,
     )
     already = [(row, seen[row.id]) for row in exported if row.id in seen]
@@ -599,7 +851,7 @@ async def export_periods(
     exports.record_lines(
         session,
         export_code=record.code,
-        source_kind=exports.PERIOD,
+        source_kind=exports.WEEKLY,
         source_ids=[row.id for row in exported],
         amount_field=amount_field,
     )

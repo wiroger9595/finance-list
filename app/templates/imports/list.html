@@ -36,7 +36,7 @@
       <a href="/imports/{{ b.id }}{% if b.status == 'awaiting_mapping' %}/mapping{% endif %}">{{ b.filename }}</a>
     </td>
     <td>{{ b.profile_code }}</td>
-    <td><span class="tag {{ b.status }}">{{ {'awaiting_mapping':'待對照','parsed':'待確認','committed':'已匯入'}.get(b.status, b.status) }}</span></td>
+    <td><span class="tag {{ b.status }}">{{ {'awaiting_mapping':'待對照','parsed':'待確認','committed':'已匯入','voided':'已作廢'}.get(b.status, b.status) }}</span></td>
     <td class="num">{{ b.ok_rows }}</td>
     <td class="num {% if b.error_rows %}bad{% endif %}">{{ b.error_rows }}</td>
     <td>{{ b.uploaded_at | dt }}</td>
