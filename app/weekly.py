@@ -7,6 +7,12 @@
 驗證出來的：370 列的列集合 100% 重現（漏 0 多 0），紅利合計 6 週有 5 週分毫
 不差。驗收測試把那 6 張表釘死，規則改壞了會當場炸。
 
+**進位看總表的公式，不看週表的數字。** 總表 J/K/L/M 四欄全欄同一條公式：
+紅利 `=ROUND(H*I*G*E/$F$2,0)` 與 3%/3 `=ROUND(E*G*3%/3,0)` 包著 ROUND，
+業績3% `=E*G*3%` 與進場耗損 `=E/20000*G*30` **沒有**。週表上那兩欄看起來都是
+整數，是 Eda 謄過去時手打進位的 —— 8 列業績列裡 5 列的 3% 欄連 .5 都還留著，
+進場耗損則是 8 列全被進成整數。照週表挑規則會挑到她的手誤。
+
 **一張表裡有兩種幣別**：紅利、0.03、3%/3、進場耗損、小計都乘過匯率，是
 **台幣**；MT 扣帳沒乘匯率，是**美元**。兩者同樣以整數 micros 存放，但絕對不能
 互相加總 —— TWD_FIELDS 把這條線劃出來，呼叫端顯示與匯出時要照它分開處理。
@@ -22,9 +28,15 @@ from typing import Any, Iterable, Mapping
 
 from app.money import MoneyError, from_micros, quantize_micros
 
-# 規則版本。Eda 回覆 MT 扣帳係數與捨入規則之後會有 v2，而已經發出去的那幾期
-# 必須還能說出自己是用哪一版算的 —— 所以它跟著快照一起存。
-RULE_VERSION = "v1"
+# 規則版本。已經發出去的那幾期必須還能說出自己是用哪一版算的 —— 所以它跟著
+# 快照一起存。改了算法就要升版號，否則同一個號碼底下會有兩套規則。
+#
+#   v1  五個台幣欄一律進位到元（照 Eda 週表上的整數反推的）
+#   v2  2026-12-29 改照總表的公式：業績3% 與進場耗損不進位（見 _exact）。
+#       週表上那兩欄的整數是謄寫時手打進位的，不是規則。
+#
+# MT 扣帳係數（_MT_COEFFICIENT）等 Eda 回覆 docs/eda-問題清單.md G3 之後會有 v3。
+RULE_VERSION = "v2"
 
 # 兩個區塊。實測六期都互斥（同一張合約同一期不會同時出現在兩區），所以它不是
 # 身分的一部分，只是說明這一列為什麼會在這裡
@@ -137,8 +149,12 @@ def _twd(value: Decimal) -> int:
     return quantize_micros(value.quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
-def _usd(value: Decimal) -> int:
-    """MT 扣帳不進位 —— 來源檔裡它本來就帶 .5 與 .25（17×30×2500/20000 = 63.75）。"""
+def _exact(value: Decimal) -> int:
+    """不進位，照算出來的值存。
+
+    總表的公式說了算：J 紅利與 L 3%/3 包著 ROUND，K 業績3% 與 M 進場耗損
+    **沒有**，MT 扣帳本來就帶 .5 與 .25（17×30×2500/20000 = 63.75）。
+    """
     return quantize_micros(value)
 
 
@@ -175,7 +191,7 @@ def _bonus_line(row, *, key, due, amount, fx, coefficient, days) -> PayoutLine:
         key=key, section=BONUS, payout_date=due,
         bonus=bonus, bonus_3pct=None, bonus_3pct_third=deduct, entry_cost=None,
         subtotal=bonus - (deduct or 0),
-        mt_debit=_usd(mt * 30 * amount / _THRESHOLD),
+        mt_debit=_exact(mt * 30 * amount / _THRESHOLD),
         used_fx_rate=str(fx), used_rate_coefficient=str(coefficient),
     )
 
@@ -188,8 +204,8 @@ def _perf3_line(row, *, key, due, amount, fx) -> PayoutLine:
     之前：「12/05～12/11 這一期怎麼會有 12/04」。入金日在畫面的「進場日期」
     那一欄本來就看得到，不需要第二個地方放它。
     """
-    three_pct = _twd(amount * fx * _THREE_PCT)
-    cost = _twd(amount / _THRESHOLD * fx * 30)
+    three_pct = _exact(amount * fx * _THREE_PCT)
+    cost = _exact(amount / _THRESHOLD * fx * 30)
     return PayoutLine(
         key=key, section=PERF3, payout_date=due,
         bonus=None, bonus_3pct=three_pct, bonus_3pct_third=None, entry_cost=cost,

@@ -7,7 +7,11 @@
 <h2>{{ weekly_period }} ～ {{ weekly_period_end }}</h2>
 {% if weekly_reports %}
 <p class="hint">
-  {{ weekly_rows | length }} 列，小計合計 NT$ {{ weekly_subtotal | twd }}。
+  {# 紅利與業績3% 分開印：Eda 的表上是三格，只印一個總數的話對帳的人會拿它
+     去比她的「紅利合計」，然後以為系統多算了錢 #}
+  {{ weekly_rows | length }} 列，紅利合計 NT$ {{ weekly_bonus_subtotal | twd }}
+  {%- if weekly_perf3_subtotal %} ＋ 業績3% NT$ {{ weekly_perf3_subtotal | twd }}
+  ＝ 總計 NT$ {{ weekly_subtotal | twd }}{% endif %}。
   出自 {{ weekly_reports | length }} 份快照：
   {%- for r in weekly_reports %}
   {{ r.period_start }}～{{ r.period_end }}（{{ r.generated_at | dt }} 由 {{ r.generated_by }}，規則 {{ r.rule_version }}）

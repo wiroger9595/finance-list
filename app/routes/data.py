@@ -565,6 +565,22 @@ async def export_contracts(
     return _download(body, fmt=format, file_name=record.file_name)
 
 
+def _section_totals(rows) -> dict[str, int]:
+    """紅利區、業績3% 區與兩者的總計。
+
+    分開加而不是只給一個總數：Eda 的週表上是三格（紅利合計、業績3%合計、
+    紅利+業績總計），畫面只印一個數字的話，對帳的人會拿它去比她的「紅利合計」，
+    然後以為系統多算了錢 —— 多出來的其實是業績區，她自己的總計也含著它。
+    """
+    bonus = sum(r.subtotal or 0 for r in rows if r.section == weekly.BONUS)
+    perf3 = sum(r.subtotal or 0 for r in rows if r.section == weekly.PERF3)
+    return {
+        "weekly_bonus_subtotal": bonus,
+        "weekly_perf3_subtotal": perf3,
+        "weekly_subtotal": bonus + perf3,
+    }
+
+
 @router.get("/periods")
 async def list_periods(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("data.view"))]):
     """系統從總表算出來的發放。
@@ -620,7 +636,7 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
             "weekly_period": chosen,
             "weekly_period_end": chosen_end,
             "weekly_reports": reports,
-            "weekly_subtotal": sum(r.subtotal or 0 for r in rows),
+            **_section_totals(rows),
         },
     )
 

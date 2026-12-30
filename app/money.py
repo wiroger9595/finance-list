@@ -94,10 +94,16 @@ def format_usd(micros: int, places: int = 2) -> str:
 
 
 def format_twd(micros: int) -> str:
-    """台幣一律整數元。
+    """台幣照 Excel 的規矩：有小數就印小數，沒有就是整數。
 
-    週報表的紅利欄在來源檔裡就是整數（公式外面包著 ROUND），印出小數點只會
-    讓人以為那是沒對齊的尾差。與 format_usd 分開命名，是因為同一張週表裡
-    紅利是台幣、MT 扣帳是美元 —— 用錯 filter 會在畫面上變成另一種幣別。
+    總表的紅利與 3%/3 公式包著 ROUND，那兩欄本來就是整數；業績3% 與進場耗損
+    沒有（見 weekly._exact），Eda 的週表上就印成 4963.5。
+
+    不固定小數位、也不四捨五入到元：四捨五入的話，畫面上各列小計加起來會跟
+    合計那一格差一塊錢（兩邊各自進位），而對帳正是這份報表存在的理由。
+
+    與 format_usd 分開命名，是因為同一張週表裡紅利是台幣、MT 扣帳是美元 ——
+    用錯 filter 會在畫面上變成另一種幣別。
     """
-    return format_usd(micros, places=0)
+    # normalize() 把 550384.000000 收成 5.50384E+5，f 格式再把它攤回一般寫法
+    return f"{from_micros(micros).normalize():f}"

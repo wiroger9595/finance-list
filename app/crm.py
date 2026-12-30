@@ -70,8 +70,9 @@ class CannotConvert(Exception):
 def to_usd_micros(amount_micros: int, *, field: str, fx_rate: str | None) -> int:
     """快照上的一個金額換成 CRM 要的美元 micros。
 
-    台幣那幾欄在產生快照時已經進位到元（見 weekly._twd），所以除回來最多差
-    半塊台幣，約 0.02 美元 —— 這個誤差是進位造成的，不是換算方式選錯。
+    紅利與 3%/3 在產生快照時已經進位到元（總表那兩欄的公式包著 ROUND，見
+    weekly._twd），所以除回來最多差半塊台幣，約 0.02 美元；業績3% 與進場耗損
+    照總表公式不進位（weekly._exact），那兩欄沒有這個誤差。
 
     換不回來就丟 CannotConvert，不要回 0 或原值：回原值是 31 倍的錯帳，
     回 0 會變成一筆 0 元入金，兩個都比停下來糟。
