@@ -27,11 +27,12 @@ CRM = "crm"
 DATA = "data"
 
 # export_line.source_kind
+# PERIOD 是 bonus_period（Eda 的週表工作表匯進來的）那條線，2026-12-30 停用；
+# 常數留著是因為舊的 export_line 列裡存著這個字串
 PERIOD = "period"
 CONTRACT = "contract"
-# weekly_payout 的一列（系統從總表算出來的那一期），與 PERIOD（Eda 的週表
-# 工作表匯進來的）各自獨立 —— 兩邊的 id 是兩個不相干的序號，混用會把別人
-# 的匯出紀錄算到自己頭上
+# weekly_payout 的一列（系統從總表算出來的那一期），與 PERIOD 各自獨立 ——
+# 兩邊的 id 是兩個不相干的序號，混用會把別人的匯出紀錄算到自己頭上
 WEEKLY = "weekly"
 
 GENERATED = "generated"

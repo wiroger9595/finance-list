@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse, Response
-from sqlalchemy import and_, case, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import joinedload
 
 from app import crm, exports, weekly, weekly_reports
@@ -32,9 +32,11 @@ from app.web import flash, render
 
 router = APIRouter()
 
-# 一頁最多畫幾列。與預覽頁同一個精神：畫面有上限，但要講出來還有多少沒畫
-LIST_LIMIT = 500
-# 匯出不受畫面上限限制 —— 匯出的目的就是把全部帶走
+# 每頁畫幾列。固定這四個值，不收網址上的任意數字 —— per_page=100000 等於把
+# 分頁繞過去，整張表又會一次畫出來。預設取最小的，第一次開頁面最輕。
+PAGE_SIZES = (30, 50, 70, 100)
+DEFAULT_PAGE_SIZE = PAGE_SIZES[0]
+# 匯出不受畫面分頁限制 —— 匯出的目的就是把全部帶走
 EXPORT_LIMIT = 50_000
 
 # 匯出帶齊總表的每一欄。畫面上只放得下 9 欄，放不下的要在這裡找得到 ——
@@ -79,7 +81,15 @@ _SHARED_FILTERS = [
     FilterField("bonus_status", "狀態", "select", ("bonus_status",)),
 ]
 
-CONTRACT_FILTERS = _SHARED_FILTERS + [EXPORTED_FILTER]
+# 客戶只加在合約頁，不進 _SHARED_FILTERS —— 週表那邊已經有「帳號或姓名」，
+# 再多一個 105 項的下拉只是把篩選列擠爆。
+#
+# 比對客戶編號不比對姓名：兩位同名客戶用姓名篩會互相撈到對方的合約。
+# 客戶名單頁點某位客戶就是靠這個條件跳過來的，數字要對得起來。
+CONTRACT_FILTERS = _SHARED_FILTERS + [
+    FilterField("client_code", "客戶", "select", ("client_code",)),
+    EXPORTED_FILTER,
+]
 
 # 系統從總表算出來的那張表。這裡沒有「發放日」這個欄位 —— 發放日的區間就是
 # 期間本身（period/period_end，由 filter_bar 直接畫出來），兩個都放就是兩個
@@ -148,15 +158,19 @@ def _chosen_amount_field(raw) -> str:
 def _filter_values(raw) -> dict[str, str]:
     """留痕用的篩選條件。
 
-    format 與 amount_field 在 detail 裡單獨記了，partial 與 show 是畫面自己的
-    事（show 只決定畫面上顯示哪一區，匯出兩區都出），四個都不是篩選條件。
+    format 與 amount_field 在 detail 裡單獨記了，其餘都是畫面自己的事：show
+    只決定畫面上顯示哪一區（匯出兩區都出），page / per_page 是看到第幾頁 ——
+    匯出不分頁，記下來只會讓人以為那一批只匯了一頁。
     """
-    skip = ("format", "partial", "amount_field", "show")
+    skip = ("format", "partial", "amount_field", "show", "page", "per_page")
     return {key: value for key, value in raw.items() if key not in skip}
 
 
 def _bonus_day_options(session) -> dict[str, list]:
-    """紅利日與狀態兩個下拉的選項。
+    """篩選列上那幾個下拉的選項，一律是 (值, 顯示文字)。
+
+    成對而不是單純的值清單：客戶下拉送出的是 client.id，但畫面上要寫姓名，
+    兩者不同。其餘兩個下拉值與顯示一樣，照樣成對 —— 模板只處理一種形狀。
 
     號數是整數欄，order_by 就是數字序 —— 不會再有「每月 2 號」排在「每月 14 號」
     後面的問題。兩個下拉都濾掉 null：那代表「這一列是另一種」，不是一個可選值。
@@ -171,7 +185,18 @@ def _bonus_day_options(session) -> dict[str, list]:
         .where(Contract.bonus_status.is_not(None))
         .order_by(Contract.bonus_status)
     ).all()
-    return {"bonus_day_of_month": list(days), "bonus_status": list(statuses)}
+    # 客戶下拉只有合約頁用得到（CONTRACT_FILTERS），週表那份定義裡沒有這一欄，
+    # 多撈一份也不會被畫出來。
+    #
+    # 值是客戶編號 —— 篩選條件比對的是 contract.client_code，送姓名進來會
+    # 一筆都篩不到。選項直接跟客戶主檔拿，同名的人它會補上編號。
+    from app.clients import options as client_options
+
+    return {
+        "bonus_day_of_month": [(d, d) for d in days],
+        "bonus_status": [(s, s) for s in statuses],
+        "client_code": client_options(session),
+    }
 
 
 def _as_date(raw: str | None) -> date | None:
@@ -185,6 +210,64 @@ def _as_date(raw: str | None) -> date | None:
 def _table_template(request: Request, full: str, partial: str) -> str:
     """即時篩選只要表格那一塊，整頁重畫會讓游標跳掉。"""
     return partial if "partial" in request.query_params else full
+
+
+def _chosen_paging(raw) -> tuple[int, int]:
+    """網址上的 page 與 per_page，正規化成能用的值。
+
+    認不得的一律回預設而不是報錯：這兩個參數是畫面自己的事，網址被改壞時該
+    退回第一頁，不該整頁壞掉。per_page 只收 PAGE_SIZES 裡的值 —— 放行任意
+    數字就等於留了一個把分頁繞過去的後門。
+    """
+    try:
+        per_page = int(raw.get("per_page") or 0)
+    except ValueError:
+        per_page = 0
+    try:
+        page = int(raw.get("page") or 1)
+    except ValueError:
+        page = 1
+    return max(page, 1), per_page if per_page in PAGE_SIZES else DEFAULT_PAGE_SIZE
+
+
+def _page_url(request: Request, page: int) -> str:
+    """換頁連結。後端算好，filters.js 還沒載入也換得了頁。
+
+    partial 不帶進去：這是給人按的連結，按了要拿到整頁，不是一塊表格片段。
+    """
+    params = {key: value for key, value in request.query_params.items()
+              if key not in ("page", "partial")}
+    params["page"] = page
+    return f"{request.url.path}?{urlencode(params)}"
+
+
+def _paging(request: Request, total: int) -> dict:
+    """分頁列要畫的東西，外加這一頁要從第幾列開始撈。
+
+    頁碼超出範圍時夾回最後一頁 —— 停在超出去的那一頁只會看到空白，而看的人
+    分不出是自己把網址改壞了還是資料真的沒了。
+    """
+    page, per_page = _chosen_paging(request.query_params)
+    pages = max(1, -(-total // per_page))
+    page = min(page, pages)
+    return {
+        "page": page, "pages": pages, "total": total,
+        "per_page": per_page, "page_sizes": PAGE_SIZES,
+        "offset": (page - 1) * per_page,
+        "prev_url": _page_url(request, page - 1) if page > 1 else None,
+        "next_url": _page_url(request, page + 1) if page < pages else None,
+    }
+
+
+def _total_rows(session, stmt) -> int:
+    """符合條件的總列數。
+
+    order_by 先拿掉：排序對 count 沒有意義，而帶著排序進子查詢有些資料庫會
+    直接拒絕。
+    """
+    return session.scalar(
+        select(func.count()).select_from(stmt.order_by(None).subquery())
+    ) or 0
 
 
 def _chosen_period(session, raw) -> tuple[date, date]:
@@ -344,12 +427,16 @@ def _contracts_query(raw):
 @router.get("/contracts")
 async def list_contracts(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("data.view"))]):
     stmt, errors = _contracts_query(request.query_params)
-    rows = session.scalars(stmt.limit(LIST_LIMIT)).all()
+    # 先數再撈：頁碼要夾回範圍內，得先知道總共幾頁
+    paging = _paging(request, _total_rows(session, stmt))
+    rows = session.scalars(
+        stmt.offset(paging["offset"]).limit(paging["per_page"])
+    ).all()
     context = {
         "rows": rows, "fields": CONTRACT_FILTERS, "errors": errors,
         "values": dict(request.query_params),
         "options": _bonus_day_options(session),
-        "limit": LIST_LIMIT, "truncated": len(rows) == LIST_LIMIT,
+        **paging,
         "export_path": "/contracts/export", "user": user,
         "exported_map": exports.exported_lookup(
             session, source_kind=exports.CONTRACT, source_ids=[r.id for r in rows]
@@ -578,7 +665,62 @@ def _chosen_section(raw) -> str:
     return chosen if any(chosen == key for key, _ in SECTION_VIEWS) else ""
 
 
-def _sections(rows, shown: str = "") -> dict:
+@dataclass(frozen=True)
+class _Summary:
+    """整段期間的概況：各區幾列、各區合計、出自哪幾份快照。
+
+    分頁之後最容易算錯的就是合計。把畫面上這一頁加一加當成「這一期要發多少
+    錢」，對帳的人會拿它去比 Eda 的合計，然後以為系統少算了錢 —— 而少掉的其實
+    在第二頁。所以合計一律另外問一次全部符合條件的列，跟頁碼無關。
+
+    快照清單同理：表頭寫的是「這一段的數字出自哪幾份快照」，只收這一頁的
+    report_id 的話，跨兩份快照的期間在第一頁會少講一份。
+    """
+
+    bonus_rows: int
+    perf3_rows: int
+    bonus: int
+    perf3: int
+    report_ids: set
+
+    @property
+    def rows(self) -> int:
+        return self.bonus_rows + self.perf3_rows
+
+
+def _weekly_summary(session, stmt) -> _Summary:
+    """整段的合計，用一次聚合查出來 —— 不把幾百列撈進記憶體只為了加總。"""
+    sub = stmt.order_by(None).subquery()
+    counted = {
+        section: (count, total)
+        for section, count, total in session.execute(
+            select(sub.c.section, func.count(),
+                   func.coalesce(func.sum(sub.c.subtotal), 0))
+            .group_by(sub.c.section)
+        )
+    }
+    bonus_rows, bonus = counted.get(weekly.BONUS, (0, 0))
+    perf3_rows, perf3 = counted.get(weekly.PERF3, (0, 0))
+    return _Summary(
+        bonus_rows=bonus_rows, perf3_rows=perf3_rows, bonus=bonus, perf3=perf3,
+        report_ids=set(session.scalars(select(sub.c.report_id).distinct())),
+    )
+
+
+def _rows_summary(rows) -> _Summary:
+    """試算那條路的合計 —— 列本來就都在記憶體裡，直接加。"""
+    bonus_rows = [r for r in rows if r.section == weekly.BONUS]
+    perf3_rows = [r for r in rows if r.section == weekly.PERF3]
+    return _Summary(
+        bonus_rows=len(bonus_rows), perf3_rows=len(perf3_rows),
+        bonus=sum(r.subtotal or 0 for r in bonus_rows),
+        perf3=sum(r.subtotal or 0 for r in perf3_rows),
+        # 試算的列還沒有快照，report_id 一律是 None
+        report_ids=set(),
+    )
+
+
+def _sections(rows, shown: str, summary: _Summary) -> dict:
     """拆成紅利區與業績3% 區：各自的列、各自的合計，以及兩者的總計。
 
     分開加而不是只給一個總數：Eda 的週表上是三格（紅利合計、業績3%合計、
@@ -588,27 +730,23 @@ def _sections(rows, shown: str = "") -> dict:
     列也在這裡分好而不是丟給模板用 selectattr 篩：section 的值是 weekly 定義的
     常數，模板寫死 'bonus' 字串的話，改常數不會有人發現。shown 要比對同一組
     常數，所以「這一區印不印」的布林也在這裡算完才給模板。
+
+    **合計與列數來自 summary，不是 rows**：rows 只有這一頁。
     """
-    bonus_rows = [r for r in rows if r.section == weekly.BONUS]
-    perf3_rows = [r for r in rows if r.section == weekly.PERF3]
-    bonus = sum(r.subtotal or 0 for r in bonus_rows)
-    perf3 = sum(r.subtotal or 0 for r in perf3_rows)
-    show_bonus = shown in ("", weekly.BONUS)
-    show_perf3 = shown in ("", weekly.PERF3)
     return {
-        "weekly_bonus_rows": bonus_rows,
-        "weekly_perf3_rows": perf3_rows,
-        "weekly_bonus_subtotal": bonus,
-        "weekly_perf3_subtotal": perf3,
-        "weekly_subtotal": bonus + perf3,
-        "show_bonus": show_bonus,
-        "show_perf3": show_perf3,
-        # 畫面上實際印幾列。兩區都開時用 rows 本身而不是兩邊相加：相加會把
-        # section 不是這兩個常數的列靜靜吃掉，底下的列數就跟表格對不起來
-        "weekly_shown_rows": (
-            len(rows) if show_bonus and show_perf3
-            else len(bonus_rows if show_bonus else perf3_rows)
-        ),
+        "weekly_bonus_rows": [r for r in rows if r.section == weekly.BONUS],
+        "weekly_perf3_rows": [r for r in rows if r.section == weekly.PERF3],
+        "weekly_bonus_count": summary.bonus_rows,
+        "weekly_perf3_count": summary.perf3_rows,
+        "weekly_bonus_subtotal": summary.bonus,
+        "weekly_perf3_subtotal": summary.perf3,
+        "weekly_subtotal": summary.bonus + summary.perf3,
+        "weekly_total_rows": summary.rows,
+        "show_bonus": shown in ("", weekly.BONUS),
+        "show_perf3": shown in ("", weekly.PERF3),
+        # 畫面上實際印幾列。用 rows 本身而不是兩區相加：相加會把 section 不是
+        # 這兩個常數的列靜靜吃掉，底下的列數就跟表格對不起來
+        "weekly_shown_rows": len(rows),
     }
 
 
@@ -616,30 +754,44 @@ def _sections(rows, shown: str = "") -> dict:
 async def list_periods(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("data.view"))]):
     """系統從總表算出來的發放，分紅利與業績3% 兩區印。
 
-    兩區都是同一份算出來的東西。Eda 的週表工作表匯進來的那一份（bonus_period）
-    不再並排顯示 —— 兩張**來源不同**的表擺在一起，對帳時分得清，但平常看的人
-    會不確定「要發的錢」是哪一張，而那個不確定比對帳方便更貴。
+    兩區都是同一份算出來的東西。（Eda 的週表工作表曾經也匯得進來，那條線
+    2026-12-30 拔掉 —— 兩張**來源不同**的表擺在一起，對帳時分得清，但平常
+    看的人會不確定「要發的錢」是哪一張，而那個不確定比對帳方便更貴。）
     """
     amount_field = _chosen_amount_field(request.query_params)
     shown = _chosen_section(request.query_params)
     chosen, chosen_end = _chosen_period(session, request.query_params)
     stmt, errors = _weekly_query(request.query_params, chosen, chosen_end, amount_field)
-    rows = session.scalars(stmt.limit(LIST_LIMIT)).all()
+    # 合計問的是整段、兩區都算，所以用還沒套「顯示」的那一份
+    summary = _weekly_summary(session, stmt)
+
+    # 「顯示」只管畫面（匯出仍含兩區，見 SECTION_VIEWS），但分頁在 SQL 層切，
+    # 它就得一起進條件 —— 撈完一頁才挑一區的話，選「只看紅利」會翻到整頁空白
+    page_stmt = stmt.where(WeeklyPayout.section == shown) if shown else stmt
 
     # 這一段還沒產生過快照 → 直接從 contract 算出來給人看。
     #
     # 不這麼做的話，沒按過「產生週表…」的期間一律是空白 —— 而總表裡明明就
     # 有那些合約。快照要保護的是「已經發出去的錢不跟著總表變動」，不是「還沒
     # 算過的期間不准看」。
-    estimated = not rows
+    estimated = summary.rows == 0
     if estimated:
         values, _ = parse_values(WEEKLY_FILTERS, request.query_params)
-        rows = filter_rows(_estimate_rows(session, chosen, chosen_end),
-                           WEEKLY_FILTERS, values)[:LIST_LIMIT]
+        all_rows = filter_rows(_estimate_rows(session, chosen, chosen_end),
+                               WEEKLY_FILTERS, values)
+        summary = _rows_summary(all_rows)
+        shown_rows = [r for r in all_rows if shown in ("", r.section)]
+        paging = _paging(request, len(shown_rows))
+        rows = shown_rows[paging["offset"]:paging["offset"] + paging["per_page"]]
+    else:
+        paging = _paging(request, _total_rows(session, page_stmt))
+        rows = session.scalars(
+            page_stmt.offset(paging["offset"]).limit(paging["per_page"])
+        ).all()
 
     # 這段期間的列可能來自好幾份快照（補算舊期間時就會）。表頭要講出是哪幾份、
     # 誰產生的，否則看到的數字出處不明
-    reports = weekly_reports.by_ids(session, {r.report_id for r in rows})
+    reports = weekly_reports.by_ids(session, summary.report_ids)
     return render(
         request,
         _table_template(request, "data/periods.html", "data/_weekly_table.html"),
@@ -656,7 +808,7 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
                 "show": shown,
             },
             "options": _bonus_day_options(session),
-            "limit": LIST_LIMIT, "truncated": len(rows) == LIST_LIMIT,
+            **paging,
             "export_path": "/periods/export",
             "amount_fields": list(crm.AMOUNT_FIELDS.items()),
             "section_views": SECTION_VIEWS,
@@ -672,7 +824,7 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
             "weekly_period": chosen,
             "weekly_period_end": chosen_end,
             "weekly_reports": reports,
-            **_sections(rows, shown),
+            **_sections(rows, shown, summary),
         },
     )
 

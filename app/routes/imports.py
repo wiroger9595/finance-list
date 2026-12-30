@@ -13,7 +13,6 @@ from app.auth import DbSession, require_perm
 from app.contracts import IDENTITY_FIELDS, RowStatus
 from app.importing.mapper import SPLIT_FIELD_LABELS, SPLIT_TRANSFORMS
 from app.importing.parser import ParserError, parse_file
-from app.periods import parse_period_from_sheet_name
 from app.importing.service import (
     PREVIEW_DISPLAY_LIMIT,
     apply_mapping,
@@ -98,14 +97,6 @@ async def upload(
         flash(request, str(exc), "error")
         return RedirectResponse("/imports", status_code=303)
 
-    if staged.period_mismatch is not None:
-        start, end = staged.period_mismatch
-        flash(
-            request,
-            f"工作表名稱寫的期間是 {start}～{end}，與上傳當下推算的這一期不同。"
-            "確認一下是不是拿到上一期的檔。",
-            "error",
-        )
     return RedirectResponse(f"/imports/{staged.batch.id}/mapping", status_code=303)
 
 
@@ -253,17 +244,6 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
         .limit(MAX_ERRORS_SHOWN)
     ).all()
 
-    # 表名與推算的期間對不上 —— 幾乎都是「複製上週的檔忘記改表名」或
-    # 「下週才補匯上週的檔」，兩者都會把整期資料記到錯的期間
-    from_name = parse_period_from_sheet_name(batch.sheet_name or "")
-    period_mismatch = (
-        from_name
-        if from_name is not None
-        and batch.period_start is not None
-        and from_name != (batch.period_start, batch.period_end)
-        else None
-    )
-
     # decimal_text 讓解不出 Decimal 的值照原文進來（總表列 86 的 'HKD7.83651'
     # 是 Eda 標記「這列要人工指定匯率」的寫法）。進得來是對的，安靜地進來不是
     # —— 算報表時這些列會被擋住不發，審核者按確認之前就該知道有幾列、是哪幾列。
@@ -311,10 +291,8 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
         ).all()
         decisions = classify_for(
             session,
-            profile,
             [{"source_row_number": r.source_row_number, "normalized": r.normalized}
              for r in all_records],
-            batch.period_start,
         )
         by_row = {d.row_number: d for d in decisions}
         counts = {status.value: 0 for status in RowStatus}
@@ -331,7 +309,6 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
             "money_fields": money_fields,
             "records": records,
             "decisions": by_row,
-            "period_mismatch": period_mismatch,
             "tolerated": tolerated,
             "counts": counts,
             # 衝突列的勾選框只畫在顯示得出來的那幾列上；超出上限的勾不到，
@@ -358,13 +335,11 @@ async def commit(
     accept_errors: Annotated[str | None, Form()] = None,
     overwrite: Annotated[list[str], Form()] = [],
 ):
-    # 勾選框的值是用 @ 接起來的身分：合約是「帳號@進場日」，期間發放多一段
-    # 期間起日。寫死兩段的話，週表的勾選永遠比不中，而且那個二元組剛好是
-    # 合約鍵 —— 會變成改到合約而不是這一期的發放。
+    # 勾選框的值是用 @ 接起來的合約身分「帳號@進場日」
     overwrite_keys = {
         tuple(parts)
         for item in overwrite
-        if len(parts := item.split("@")) in (2, 3) and all(parts)
+        if len(parts := item.split("@")) == 2 and all(parts)
     }
     try:
         batch = commit_import(

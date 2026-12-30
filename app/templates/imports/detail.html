@@ -12,9 +12,6 @@
     <dt>總列數</dt><dd>{% if batch.status == 'awaiting_mapping' %}{{ batch.total_rows }}（還沒對照，尚未讀進資料列）{% else %}{{ batch.total_rows }}（成功 {{ batch.ok_rows }}、失敗 {{ batch.error_rows }}）{% endif %}</dd>
     <dt>檔案雜湊</dt><dd><code class="hash">{{ batch.file_sha256 }}</code></dd>
     <dt>上傳</dt><dd>{{ batch.uploaded_at | dt }} by {{ batch.uploaded_by }}</dd>
-    {% if batch.period_start %}
-    <dt>期間</dt><dd>{{ batch.period_start }} ～ {{ batch.period_end }}</dd>
-    {% endif %}
     {% if batch.voided_at %}
     <dt>作廢</dt><dd>{{ batch.voided_at | dt }} by {{ batch.voided_by }}　{{ batch.void_reason }}</dd>
     {% endif %}
@@ -22,15 +19,6 @@
     <dt>匯入</dt><dd>{{ batch.committed_at | dt }} by {{ batch.committed_by }}</dd>
     {% endif %}
   </dl>
-
-  {% if period_mismatch %}
-  <p class="bad">
-    工作表名稱寫的期間是 {{ period_mismatch[0] }} ～ {{ period_mismatch[1] }}，
-    與這批被記成的 {{ batch.period_start }} ～ {{ batch.period_end }} 不一致。
-    期間是以上傳當下的日期推算的 —— 如果這是補匯舊檔，或 Eda 複製上週的檔忘了改表名，
-    這批資料就會記到錯的期間。確認無誤再匯入。
-  </p>
-  {% endif %}
 
   {# 解不出數字的值照原文收進來了。不是錯誤列 —— 但算報表時會被擋住不發，
      所以按確認之前要知道是哪幾列。 #}

@@ -26,6 +26,15 @@ UNGUARDED = {
     "/healthz",
     "/login",
     "/logout",
+    # 自己的帳號。每個登入的人都要能看、能改自己的名字與頭像 —— 掛任何
+    # 權限都會變成「某些角色不能改自己的密碼」
+    "/account",
+    "/account/name",
+    "/account/avatar",
+    "/account/avatar/clear",
+    # 頭像圖檔。導覽列與帳號管理都要畫別人的，所以不是只能看自己那張；
+    # 但仍要登入才拿得到 —— 人臉跟姓名帳號一樣是個資
+    "/account/avatar/{user_id}/{token}",
     "/password",
     "/reset/{token}",  # 收到連結的人正是登不進來的那個人，不能要求先登入
     "/openapi.json",
@@ -100,7 +109,15 @@ def test_the_guarded_route_count_matches_the_spec():
     # （POST /imports/{batch_id}/void）。多了少了都該有人看一眼，不是默默通過
     routes = _guarded_routes()
     # 29 = 31 − /periods/generate 的 GET+POST（定案併進匯出，2026-12-29）
-    assert len(routes) == 29
+    # 33 = 29 + 人工建檔四個（GET /contracts/new、POST /contracts、
+    #      GET/POST /contracts/{id}/edit，2026-12-30）
+    # 38 = 33 + 客戶主檔五個（GET /clients、GET /clients/new、POST /clients、
+    #      GET/POST /clients/{id}/edit，2026-12-30）
+    assert len(routes) == 38
+    # 數權限不數路徑前綴：/contracts 底下還有總表列表與匯出那三個，它們是
+    # data.view / export.preview，不是建檔的端點。
+    # 八個 = 人工建合約四個 + 客戶主檔四個（名單本身是 data.view）
+    assert len([r for r in routes if r[2] == "contract.edit"]) == 8
     assert len([r for r in routes if r[1].startswith("/users")]) == 6
 
 

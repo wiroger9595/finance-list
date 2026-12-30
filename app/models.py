@@ -85,13 +85,52 @@ class User(Base):
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
+    # 頭像內容的雜湊前 16 碼，None = 沒有頭像。
+    #
+    # 一個欄位同時回答「有沒有」與「是哪一張」：網址帶著它
+    # （/account/avatar/7/a1b2…），所以換了圖網址必換、沒換圖網址不變，
+    # 瀏覽器那邊 cache 得住又不會看到舊的。用流水號版本的話，「移除頭像」
+    # 要讓舊網址失效就得往上加，可是那又讓「有沒有」永遠是真。
+    avatar_token: Mapped[str | None] = mapped_column(String(16))
+
     def can(self, perm: str) -> bool:
         return has_perm(self.role, perm)
+
+    @property
+    def has_avatar(self) -> bool:
+        return self.avatar_token is not None
+
+    @property
+    def initials(self) -> str:
+        """沒上傳頭像時畫的字。取第一個字 —— 中文名取姓，英文名取首字母。"""
+        name = (self.display_name or self.username).strip()
+        return name[0].upper() if name else "?"
 
     @property
     def can_self_commit(self) -> bool:
         """能不能確認自己上傳的批次。模板用它決定畫不畫按鈕。"""
         return can_self_commit(self.role)
+
+
+class UserAvatar(Base):
+    """使用者的頭像。
+
+    跟 user 分成兩張表而不是在 user 上加一個 BLOB 欄位，理由與 ImportFile
+    一樣：登入每一個請求都要撈 user，BLOB 在同一張表上的話每次都會把圖片
+    一起拉回來。分開之後只有 /account/avatar 那一條路徑碰得到它。
+
+    存 DB 而不是磁碟：Render 免費方案沒有持久磁碟，重新部署就沒了。上傳時
+    已經縮成 256×256 的 PNG（見 app/avatars.py），一張約 50 KB。
+    """
+
+    __tablename__ = "user_avatar"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("user.id", ondelete="CASCADE"), primary_key=True
+    )
+    content: Mapped[bytes] = mapped_column(Blob)
+    content_type: Mapped[str] = mapped_column(String(64))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class AuditLog(Base):
@@ -125,13 +164,14 @@ class SourceProfile(Base):
     name: Mapped[str] = mapped_column(String(128))
     file_kind: Mapped[str] = mapped_column(String(8))  # csv | xlsx
     sheet_name: Mapped[str | None] = mapped_column(String(128))  # None = 第一個工作表
-    # 用位置取工作表，Python 負索引語意（-1 = 最後一張）。W 專案週表的名稱每週
-    # 都不同（20261212-20261218），寫死名字必壞，但位置固定。
+    # 用位置取工作表，Python 負索引語意（-1 = 最後一張）。表名每期都不同的
+    # 檔案（例如 20261212-20261218）寫死名字必壞，但位置固定。
     # sheet_name 有值時優先用名字，兩個都沒有才取第一張。
     sheet_index: Mapped[int | None] = mapped_column(Integer)
     header_row: Mapped[int] = mapped_column(Integer, default=1)
-    # 這個來源的每一列是什麼：contract = 一張合約（總表）、
-    # bonus_period = 某合約在這期的發放（週表）。commit 要靠它決定往哪張表寫。
+    # 匯入的每一列是什麼。曾經有 bonus_period（週表）那條路，2026-12-30 拔掉之後
+    # 只剩 contract，程式沒有任何一處再讀它。欄位留著不做 migration —— 拿掉要
+    # 整張表重建，而 libsql 的 DDL 不在交易裡（見 BonusPeriod.export_code 的說明）。
     record_kind: Mapped[str] = mapped_column(String(16), default="contract")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     notes: Mapped[str | None] = mapped_column(Text)
@@ -195,12 +235,10 @@ class ImportBatch(Base):
     status: Mapped[str] = mapped_column(String(16), default="parsed", index=True)
     uploaded_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     uploaded_by: Mapped[str] = mapped_column(String(64))
-    # 期間在 preview 當下算好就凍結：週五上傳、隔天週六才按確認匯入時，
-    # 不能讓同一批資料落到下一期（spec §3）
+    # 週表匯入那條路留下的欄位，一律 NULL（見 SourceProfile.record_kind）
     period_start: Mapped[date | None] = mapped_column(Date)
     period_end: Mapped[date | None] = mapped_column(Date)
-    # 來源工作表的名稱。週表的期間寫在表名裡，而表名是人取的、會忘記改 ——
-    # 留著它，預覽頁才講得出「表名寫的是上一期」
+    # 來源工作表的名稱。批次頁靠它講得出這批是從哪一張表讀的
     sheet_name: Mapped[str | None] = mapped_column(String(128))
     # 這批實際用的欄位對照，確認當下從 profile 複製的完整快照。不是指向
     # field_mapping —— profile 之後怎麼改，都不該改變「這批資料當時是怎麼
@@ -242,8 +280,8 @@ class ImportFile(Base):
     檔案留在磁碟的話 server 一重建就回溯不到來源檔了。xlsx 本身是 zip，
     三千列實測只有 61 KB，存 DB 不是負擔。
 
-    主鍵是內容雜湊而不是批次：一個 xlsm 裡有總表與週表兩張工作表，各自用一個
-    來源格式匯入，是兩個批次、同一份內容。以批次為鍵會把同樣的 59 KB 存兩遍。
+    主鍵是內容雜湊而不是批次：同一個 xlsm 可以用不同的來源格式各匯一次，
+    是兩個批次、同一份內容。以批次為鍵會把同樣的 59 KB 存兩遍。
     """
 
     __tablename__ = "import_file"
@@ -295,14 +333,42 @@ class RawRecord(Base):
     batch: Mapped[ImportBatch] = relationship(back_populates="records")
 
 
+class Client(Base):
+    """一位客戶。
+
+    在這張表出現之前，「客戶」只是 contract.client_name 這個字串 —— 於是沒有
+    合約的客戶不存在，而新簽約時順序正好相反：人先來，合約才建。
+
+    **身分是 id，不是姓名。** 姓名刻意沒有唯一約束 —— 兩位「王小明」是會發生
+    的事，擋住的話使用者只能把第二位寫成「王小明2」，那是把身分塞進顯示用的
+    欄位（見 migration d1b83f05ae27）。
+
+    合約經 contract.client_code 指過來，所以改名不必動合約的關聯。
+    contract.client_name 仍然留著，那是匯入檔上的原文。
+    """
+
+    __tablename__ = "client"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # 對外講得出口的編號（BKS-A3F9K2），同時是合約關聯的鍵（contract.client_code）。
+    #
+    # NOT NULL 是因為它是關聯鍵：可為空的話，「這張合約沒指定客戶」與「這位
+    # 客戶還沒發編號」會變成同一種狀態，查不出是哪一種。
+    # 唯一約束在這裡，不只靠 clients.generate_code 的查詢（那擋不住並行）
+    code: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(128), index=True)
+    note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class Contract(Base):
     """一張合約。
 
     身分是「買入帳號 + 進場日期」—— 一個帳號會有多張合約（不同進場日、不同
     金額、不同紅利日），所以帳號本身不是身分。
 
-    總表是累積清單（每週在底部追加新簽的，舊列留著），週表則是紅利日落在該週
-    的合約；兩邊的列都可能是這張表的來源，所以兩種 record_kind 都會寫到這裡。
+    來源是 Eda 的總表 —— 累積清單，每週在底部追加新簽的，舊列留著。
     """
 
     __tablename__ = "contract"
@@ -314,7 +380,16 @@ class Contract(Base):
     buy_account: Mapped[str] = mapped_column(String(64), index=True)
     trade_date: Mapped[date] = mapped_column(Date, index=True)
     sell_account: Mapped[str | None] = mapped_column(String(64))
+    # 檔案上那一格寫什麼。保留原文，不因為客戶改名就跟著變 —— 對帳時要能
+    # 拿它跟手上那份 Excel 逐格比對
     client_name: Mapped[str | None] = mapped_column(String(128))
+    # 這張合約屬於誰，存客戶編號（BKS-A3F9K2）。
+    #
+    # 可為空：匯入的檔案目前只有姓名，對到兩位同名客戶時沒有人能決定是哪一位，
+    # 那種列要進得來但標示成未關聯等人處理（見 migration f2a61c84de95）。
+    client_code: Mapped[str | None] = mapped_column(
+        ForeignKey("client.code", ondelete="SET NULL"), index=True
+    )
     amount_usd: Mapped[int | None] = mapped_column(BigInteger)
 
     # 紅利日拆成兩欄（來源檔 F 欄一格同時裝著兩件事，見 mapper 的 bonus_day）。
@@ -380,6 +455,35 @@ class Contract(Base):
     payouts: Mapped[list["WeeklyPayout"]] = relationship(
         back_populates="contract", cascade="all, delete-orphan"
     )
+    client: Mapped["Client | None"] = relationship(lazy="joined")
+
+    @property
+    def display_client(self) -> str:
+        """畫面上要顯示哪個名字。
+
+        關聯得到客戶就用客戶當下的名字（客戶改名，所有合約跟著顯示新名字，
+        不必去改每一列）；關聯不到就退回檔案原文，那至少還看得出這張合約
+        是誰的 —— 顯示空白會讓人以為資料掉了。
+        """
+        if self.client is not None:
+            return self.client.name
+        return self.client_name or "—"
+
+    @property
+    def is_manual(self) -> bool:
+        """這張合約目前的值有沒有任何批次背書。
+
+        問的不是「誰建的」而是「能不能放心讓人改」—— 兩個 batch_id 都空，
+        表示沒有任何一份 Eda 的檔案寫過這幾欄，人工改它不會蓋掉對過帳的資料。
+
+        手動建的合約被總表覆蓋時，writing.py 會寫上 last_seen_batch_id，
+        於是它自動變成唯讀，不需要另一套狀態欄位。
+
+        邊角：總表帶到這張合約、而且每一欄都跟人填的一模一樣（判成 SEEN）時，
+        writing.py 刻意整列不動、連 last_seen_batch_id 都不寫，所以它會繼續
+        算「手動」。金額不受影響，只是編輯權多留一陣子。
+        """
+        return self.first_seen_batch_id is None and self.last_seen_batch_id is None
 
 
 class ContractLots(Base):
@@ -416,10 +520,13 @@ class ContractLots(Base):
 
 
 class BonusPeriod(Base):
-    """一張合約在某一期（週六～週五）的發放。
+    """Eda 的週表工作表匯進來的那一期發放。**已停用。**
 
-    同一張合約每個月都會在週表再出現一次，所以期間是身分的一部分。
-    金額可為 null：0.03 / 3%/3 / 進場耗損 在條件不成立時，來源檔就是空白。
+    2026-12-30 拔掉週表匯入（匯入只走總表），這張表不再有任何寫入，程式也
+    沒有一處讀它。表留著不做 migration：拔掉時它是 0 列，而 libsql 的 DDL
+    不在交易裡，drop 到一半失敗的代價大於留一張空表。
+
+    要發的錢一律看 WeeklyPayout —— 系統自己從總表算出來的那一份。
     """
 
     __tablename__ = "bonus_period"
@@ -465,8 +572,8 @@ class BonusPeriod(Base):
 class WeeklyReport(Base):
     """一次「產生這一期的週表」。
 
-    與 bonus_period 那條線並存：bonus_period 是 Eda 的週表工作表匯進來的，
-    這裡是系統自己從總表算出來的。兩邊同一期擺在一起就是對帳，差異看得見。
+    系統自己從總表算出來的那一份。（曾經有另一條線 bonus_period，是 Eda 的
+    週表工作表匯進來的，2026-12-30 拔掉。）
 
     同一期可以有很多筆（每重算一次一筆），WeeklyPayout.report_id 指向最近一次。
     """

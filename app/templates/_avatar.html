@@ -1,0 +1,13 @@
+{# 頭像。導覽列、帳號設定頁與帳號管理共用。
+
+   沒上傳過就畫名字的第一個字 —— 留白或放一個通用剪影的話，一排人看起來
+   全都一樣，而這個圓圈的用途正是「一眼分得出是誰」。 #}
+{% macro avatar(person, size=28) %}
+{%- if person.has_avatar -%}
+<img class="avatar" width="{{ size }}" height="{{ size }}" alt="{{ person.display_name }}"
+     src="/account/avatar/{{ person.id }}/{{ person.avatar_token }}">
+{%- else -%}
+<span class="avatar initials" style="width:{{ size }}px;height:{{ size }}px;font-size:{{ (size * 0.45) | round | int }}px"
+      aria-hidden="true">{{ person.initials }}</span>
+{%- endif -%}
+{% endmacro %}

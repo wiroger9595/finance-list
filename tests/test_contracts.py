@@ -96,3 +96,17 @@ def test_lots_fields_are_separate_from_contract_fields():
         "system_date", "lots", "lot_days", "lots_subtotal",
         "compound_date", "compound_monthly", "compound_days", "compound_lots_subtotal",
     }
+
+
+def test_every_manual_entry_field_has_a_form_definition():
+    """MANUAL_ENTRY_FIELDS 是推導出來的，FIELDS 是手寫的 —— 兩份要對得起來。
+
+    Eda 的檔案多一欄時 MANUAL_ENTRY_FIELDS 會自己長出來，但 contract_entry
+    的 FIELDS 不會，於是 _parse 在 FIELDS[field] 噴 KeyError，整個
+    /contracts/new 變 500 —— 而錯誤訊息完全不會提到這兩份清單。
+    """
+    from app.contract_entry import FIELDS
+    from app.contracts import MANUAL_ENTRY_FIELDS
+
+    missing = set(MANUAL_ENTRY_FIELDS) - set(FIELDS)
+    assert not missing, f"這幾欄要在 contract_entry.FIELDS 補上標籤與型別：{missing}"

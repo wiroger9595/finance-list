@@ -1,0 +1,38 @@
+{# 分頁列。兩個列表頁共用。
+
+   一定要擺在即時篩選會換掉的那一塊裡面（data-table / data-count）：留在外面的
+   話，篩完條件表格換了、頁碼還停在「第 5 / 9 頁」，而重篩過的結果可能只有一頁。
+
+   換頁走 <a href>，網址由後端算好 —— filters.js 還沒載入（或壞了）也換得了頁。
+   每頁筆數的下拉不在這裡，它在篩選列那張 form 裡：改筆數等於重新分頁，本來就
+   該回到第一頁，而 filters.js 重畫時不帶 page，剛好就是第一頁。 #}
+<nav class="pager">
+  <span>共 {{ total }} 列 · 第 {{ page }} / {{ pages }} 頁</span>
+  {# 直接跳頁。上一頁／下一頁只走得到隔壁，頁數一多就要按很多次。
+     只有一頁時不畫 —— 永遠只有一個選項的下拉只是雜訊。
+     option 的值是頁碼不是整個網址：頁數上千時，每個選項各背一條網址會讓
+     這一塊的 HTML 大上好幾十倍。網址由 filters.js 拿現在的條件加上頁碼組。 #}
+  {% if pages > 1 %}
+  <label class="jump">跳到第
+    <select data-page-jump>
+      {% for n in range(1, pages + 1) %}
+      <option value="{{ n }}"{% if n == page %} selected{% endif %}>{{ n }}</option>
+      {% endfor %}
+    </select>
+    頁
+  </label>
+  {% endif %}
+  <span class="range">
+    {# 到頭了就不給連結。按鈕留著卻按不動只會讓人一直試 #}
+    {% if prev_url %}
+    <a class="button" data-page href="{{ prev_url }}">← 上一頁</a>
+    {% else %}
+    <span class="button" aria-disabled="true">← 上一頁</span>
+    {% endif %}
+    {% if next_url %}
+    <a class="button" data-page href="{{ next_url }}">下一頁 →</a>
+    {% else %}
+    <span class="button" aria-disabled="true">下一頁 →</span>
+    {% endif %}
+  </span>
+</nav>

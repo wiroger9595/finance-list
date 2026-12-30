@@ -5,7 +5,14 @@
 <h1>總表</h1>
 <p class="hint">已經收進來的全部合約。一張合約的身分是「買入帳號 + 進場日期」，同一個帳號可以有多張。</p>
 
-{{ filter_bar(fields, values, errors, options, export_path) }}
+{% if user.can('contract.edit') %}
+{# 不用 .actions —— 那個 class 自帶 border-top，是給頁尾動作列的，放在這裡
+   會變成一條分隔線配一個小連結，掃頁面時整個看不到 #}
+<p><a class="button primary" href="/contracts/new">＋ 手動新增合約</a></p>
+{% endif %}
+
+{{ filter_bar(fields, values, errors, options, export_path,
+              page_sizes=page_sizes, per_page=per_page) }}
 {% include "data/_contracts_table.html" %}
 
 <p class="hint">

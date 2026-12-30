@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 
-from app.periods import parse_period_from_sheet_name, week_period
+from app.periods import week_period
 
 
 def test_saturday_starts_a_new_period():
@@ -27,19 +27,6 @@ def test_taipei_saturday_early_morning_counts_as_the_new_period():
 def test_period_can_span_the_new_year():
     at = datetime(2026, 12, 28, 3, 0, tzinfo=timezone.utc)
     assert week_period(at) == (date(2026, 12, 26), date(2027, 1, 1))
-
-
-def test_parses_sheet_name():
-    assert parse_period_from_sheet_name("20261212-20261218") == (
-        date(2026, 12, 12),
-        date(2026, 12, 18),
-    )
-
-
-def test_unparseable_sheet_name_is_not_an_error():
-    assert parse_period_from_sheet_name("總表") is None
-    assert parse_period_from_sheet_name("1212-1218") is None
-    assert parse_period_from_sheet_name("20261299-20261218") is None
 
 
 def test_naive_datetime_is_refused():

@@ -30,7 +30,7 @@ nav a { color: var(--muted); text-decoration: none; }
 nav a:hover, nav a.on { color: var(--ink); }
 nav .brand { font-weight: 650; color: var(--ink); margin-right: 8px; }
 nav .spacer { flex: 1; }
-nav .who { color: var(--muted); }
+nav .who { color: var(--muted); display: inline-flex; align-items: center; gap: 7px; }
 nav form { display: inline; }
 main { max-width: 1180px; margin: 0 auto; padding: 24px; }
 h1 { font-size: 21px; margin: 0 0 4px; }
@@ -111,6 +111,21 @@ button[disabled] { opacity: .45; cursor: not-allowed; }
 code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; }
 code.hash { color: var(--muted); word-break: break-all; }
 
+/* 頭像。沒上傳過的畫名字第一個字 —— 一排人才分得出誰是誰。
+   兩種狀態共用同一組尺寸與圓角，換上換下時位置不會跳。 */
+.avatar {
+  border-radius: 50%; object-fit: cover; flex: none;
+  background: var(--bg); border: 1px solid var(--line);
+}
+.avatar.initials {
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); font-weight: 600; line-height: 1; user-select: none;
+}
+/* 大頭貼與上傳表單並排。表單自己撐開剩下的寬度，圖固定在左邊 */
+.avatar-row { display: flex; gap: 16px; align-items: flex-start; margin: 16px 0; }
+.avatar-row form { flex: 1; min-width: 0; }
+.avatar-row input[type=file] { min-width: 0; max-width: 100%; }
+
 dl.meta { display: grid; grid-template-columns: 90px 1fr; gap: 6px 16px; margin: 0; }
 dl.meta dt { color: var(--muted); font-size: 13px; }
 dl.meta dd { margin: 0; }
@@ -162,11 +177,27 @@ button, .button {
   border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px;
 }
 button:hover, .button:hover { border-color: var(--accent); color: var(--accent); }
-button.primary { background: var(--accent); color: #fff; border-color: transparent; }
+/* .button 本來吃不到 primary —— 樣式只掛在 button 元素上，<a class="button primary">
+   會退回成灰框。連結型的主要動作（總表的「手動新增合約」）需要它 */
+button.primary, .button.primary { background: var(--accent); color: #fff; border-color: transparent; }
+.button.primary:hover { color: #fff; opacity: .9; }
 button.danger { color: var(--bad); }
 button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 
 .count { color: var(--muted); font-size: 13px; margin: 8px 0 0; }
+.count p { margin: 6px 0 0; }
+
+/* 分頁列：列數在左、換頁在右。窄螢幕換行而不是把按鈕擠扁 */
+.pager { display: flex; align-items: center; justify-content: space-between;
+         gap: 12px; flex-wrap: wrap; }
+.pager .range { display: flex; gap: 8px; }
+/* 跳頁下拉：跟左邊的列數同一行，不要撐開整列的高度 */
+.pager .jump { display: flex; align-items: center; gap: 6px; margin-right: auto; }
+/* 全域的 min-width: 180px 是給篩選列那種整排控制項用的，一個只裝頁碼的
+   下拉吃不到那麼寬 —— 不覆寫的話它會把分頁列撐開大半 */
+.pager .jump select { margin-top: 0; padding: 4px 6px; min-width: 0; }
+/* 到頭的那一邊不是連結，灰掉並擋住點擊 —— 看起來能按卻沒反應更糟 */
+.pager .button[aria-disabled="true"] { opacity: .45; cursor: not-allowed; pointer-events: none; }
 
 
 /* ── 窄螢幕 ───────────────────────────────────────────────────────────

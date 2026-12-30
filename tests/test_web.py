@@ -83,7 +83,7 @@ def test_logout_clears_the_session(client, user):
     assert client.get("/imports", follow_redirects=False).status_code == 303
 
 
-def make_profile(client, code, fields, *, name="測試格式", record_kind="contract",
+def make_profile(client, code, fields, *, name="測試格式",
                  file_kind="csv", **extra):
     """建一個來源格式與它的欄位對照。
 
@@ -92,7 +92,7 @@ def make_profile(client, code, fields, *, name="測試格式", record_kind="cont
     client.post(
         "/mappings",
         data={"code": code, "name": name, "file_kind": file_kind,
-              "header_row": 1, "record_kind": record_kind, **extra},
+              "header_row": 1, **extra},
         follow_redirects=False,
     )
     for field in fields:
@@ -268,8 +268,8 @@ CONTRACT_FIELDS = (
 )
 
 
-def setup_contract_profile(client, record_kind="contract"):
-    make_profile(client, "w-test", CONTRACT_FIELDS, name="W 測試", record_kind=record_kind)
+def setup_contract_profile(client):
+    make_profile(client, "w-test", CONTRACT_FIELDS, name="W 測試")
 
 
 def upload_contract(client, text=CONTRACT_CSV, filename="w.csv"):
@@ -335,95 +335,6 @@ def test_checked_conflict_is_overwritten(client, user, session, reviewer):
     assert 999_000_000 in {c.amount_usd for c in session.query(Contract).all()}
 
 
-def _create_profile(client, code, record_kind):
-    return client.post(
-        "/mappings",
-        data={"code": code, "name": "測試", "file_kind": "xlsm",
-              "header_row": 1, "record_kind": record_kind},
-        follow_redirects=False,
-    )
-
-
-def test_create_profile_with_record_kind(client, user, session):
-    login(client)
-    _create_profile(client, "w-kind", "bonus_period")
-    assert session.get(SourceProfile, "w-kind").record_kind == "bonus_period"
-
-
-def test_unknown_record_kind_is_rejected(client, user, session):
-    login(client)
-    _create_profile(client, "w-bad", "whatever")
-    assert session.get(SourceProfile, "w-bad") is None
-    assert "每列是什麼" in client.get("/mappings").text
-
-
-def test_record_kind_defaults_to_contract(client, user, session):
-    login(client)
-    client.post(
-        "/mappings",
-        data={"code": "w-default", "name": "預設", "file_kind": "csv", "header_row": 1},
-        follow_redirects=False,
-    )
-    assert session.get(SourceProfile, "w-default").record_kind == "contract"
-
-
-def test_period_is_shown_for_weekly_profiles_only(client, user):
-    login(client)
-    setup_contract_profile(client, record_kind="bonus_period")
-    page = client.get(upload_contract(client).headers["location"])
-    assert "期間" in page.text
-
-
-def test_period_mismatch_warning_reaches_the_preview_page(client, user, session, monkeypatch):
-    """表名的期間與推算的不一致要看得到。
-
-    這是「同一份週表隔週重送 → 同一筆紅利記成兩期」唯一的防線：期間來自
-    上傳當下的日期，資料本身看不出重複，不講出來就沒有人會發現。
-    """
-    import io
-    from datetime import datetime, timezone
-
-    import openpyxl
-
-    login(client)
-    client.post("/mappings", data={"code": "wk", "name": "週表", "file_kind": "xlsx",
-                                   "header_row": 1, "sheet_index": "-1",
-                                   "record_kind": "bonus_period"}, follow_redirects=False)
-    for source, target, transform in (("帳號", "buy_account", "account_no"),
-                                      ("日期", "trade_date", "date"),
-                                      ("金額", "amount_usd", "money")):
-        client.post("/mappings/wk/fields",
-                    data={"source_column": source, "target_field": target,
-                          "transform": transform}, follow_redirects=False)
-
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "20261205-20261211"      # 上一期的表名
-    ws.append(["帳號", "日期", "金額"])
-    ws.append(["22168", "2026-12-21", "100.00"])
-    buf = io.BytesIO()
-    wb.save(buf)
-
-    monkeypatch.setattr("app.importing.service.utcnow",
-                        lambda: datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc))
-    response = client.post(
-        "/imports", data={"profile_code": "wk"},
-        files={"file": ("w.xlsx", buf.getvalue(),
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
-        follow_redirects=False,
-    )
-    # 警告在對照頁就看得到 —— 期間是上傳當下凍結的，不必等到預覽
-    location = response.headers["location"]
-    mapping_page = client.get(location)
-    assert "2026-12-05" in mapping_page.text and "2026-12-11" in mapping_page.text
-
-    page = client.get(confirm_default_mapping(client, location).headers["location"])
-    assert "2026-12-05" in page.text and "2026-12-11" in page.text
-    assert "表名" in page.text
-    # 警告不擋匯入
-    assert "確認匯入" in page.text
-
-
 def test_committed_batch_shows_what_it_actually_took(client, user):
     """commit 後重算會變成「新增 0 列」—— 看起來像什麼都沒收進去。
 
@@ -452,70 +363,26 @@ def test_conflicts_beyond_the_display_limit_are_called_out(client, user, monkeyp
     assert "只有前" in page.text
 
 
-PERIOD_CSV = (
-    "帳號,日期,姓名,金額,紅利\n"
-    "22168,2026-12-21,素,100.00,10.00\n"
-)
-
-
-def setup_period_profile(client):
-    make_profile(client, "wk2", CONTRACT_FIELDS + (("紅利", "bonus", "money"),),
-                 name="W 週表", record_kind="bonus_period")
-
-
-def upload_period(client, text=PERIOD_CSV, filename="wk.csv"):
-    return upload_to(client, "wk2", text, filename)
-
-
-def test_weekly_conflict_checkbox_carries_the_period(client, user, session, reviewer):
-    """週表的身分是三元組（帳號, 進場日, 期間起日）。
-
-    checkbox 只送前兩段的話，比對永遠不相等 —— 而那個二元組剛好是合約鍵，
-    勾選的結果會變成改到 contract，使用者想改的那一期紅利原封不動。
-    """
-    from app.models import BonusPeriod, Contract
-
-    login(client)
-    setup_period_profile(client)
-    commit_at(client, upload_period(client).headers["location"])
-
-    changed = PERIOD_CSV.replace(",10.00", ",11.00")
-    url = upload_period(client, changed, "wk-fix.csv").headers["location"]
-    page = client.get(url)
-    assert "衝突 1 列" in page.text
-
-    # value 必須帶著期間那一段
-    import re
-    value = re.search(r'name="overwrite"\s+value="([^"]+)"', page.text).group(1)
-    assert value.count("@") == 2, f"checkbox 少了期間那一段：{value}"
-
-    commit_at(client, url, overwrite=value)
-    assert {p.bonus for p in session.query(BonusPeriod).all()} == {11_000_000}
-    # 合約的姓名不該被這次勾選動到
-    assert {c.client_name for c in session.query(Contract).all()} == {"素"}
-
-
 def test_profile_settings_can_be_edited(client, user, session):
-    """notes 原本是死欄位（沒有任何地方讀寫），record_kind 建立後也改不了 ——
+    """notes 原本是死欄位（沒有任何地方讀寫），名稱也改不了 ——
     設錯只能刪掉重建，而它一旦有匯入批次就刪不掉。"""
     login(client)
     make_profile(client, "w-edit", CONTRACT_FIELDS, name="原名")
     client.post(
         "/mappings/w-edit/settings",
-        data={"name": "新名", "record_kind": "bonus_period",
-              "notes": "週表名稱每週變，用位置 -1", "is_active": "1"},
+        data={"name": "新名", "notes": "表名每期都變，用位置 -1", "is_active": "1"},
         follow_redirects=False,
     )
     session.expire_all()
     p = session.get(SourceProfile, "w-edit")
-    assert (p.name, p.record_kind, p.notes) == ("新名", "bonus_period", "週表名稱每週變，用位置 -1")
+    assert (p.name, p.notes) == ("新名", "表名每期都變，用位置 -1")
 
 
 def test_profile_can_be_deactivated(client, user, session):
     login(client)
     make_profile(client, "w-off", CONTRACT_FIELDS)
     client.post("/mappings/w-off/settings",
-                data={"name": "測試格式", "record_kind": "contract", "notes": ""},
+                data={"name": "測試格式", "notes": ""},
                 follow_redirects=False)
     session.expire_all()
     assert session.get(SourceProfile, "w-off").is_active is False
@@ -523,22 +390,11 @@ def test_profile_can_be_deactivated(client, user, session):
     assert "w-off" not in client.get("/imports").text
 
 
-def test_bad_record_kind_on_edit_is_refused(client, user, session):
-    login(client)
-    make_profile(client, "w-keep", CONTRACT_FIELDS)
-    client.post("/mappings/w-keep/settings",
-                data={"name": "x", "record_kind": "nonsense", "notes": ""},
-                follow_redirects=False)
-    session.expire_all()
-    assert session.get(SourceProfile, "w-keep").record_kind == "contract"
-
-
 def test_notes_are_shown_on_the_profile_page(client, user, session):
     login(client)
     make_profile(client, "w-note", CONTRACT_FIELDS)
     client.post("/mappings/w-note/settings",
-                data={"name": "x", "record_kind": "contract",
-                      "notes": "標題在第 3 列", "is_active": "1"},
+                data={"name": "x", "notes": "標題在第 3 列", "is_active": "1"},
                 follow_redirects=False)
     assert "標題在第 3 列" in client.get("/mappings/w-note").text
 

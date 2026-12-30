@@ -12,7 +12,8 @@
 {{ filter_bar(fields, values, errors, options, None if estimated else export_path,
               amount_fields,
               period={'period': weekly_period, 'period_end': weekly_period_end},
-              sections=section_views) }}
+              sections=section_views,
+              page_sizes=page_sizes, per_page=per_page) }}
 {% include "data/_weekly_table.html" %}
 
 <p class="hint">

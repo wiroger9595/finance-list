@@ -20,7 +20,6 @@ from app.importing.service import (
 from app.models import (
     ContractLots,
     AuditLog,
-    BonusPeriod,
     Contract,
     FieldMapping,
     ImportBatch,
@@ -337,68 +336,6 @@ def test_same_file_same_profile_is_still_a_duplicate(session, profile, weekly_pr
 CSV_WEEK_TWO = CSV_OK + "carol@example.com,0012347,80.00,2026-04-03\n"
 
 
-def test_preview_freezes_the_period_on_the_batch(session, profile, monkeypatch):
-    profile.record_kind = "bonus_period"
-    session.commit()
-    # 2026-12-15（週二）上傳 → 期間是 12/12（六）～12/18（五）
-    monkeypatch.setattr("app.importing.service.utcnow",
-                        lambda: datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc))
-    result = do_preview(session, CSV_OK)
-    assert result.batch.period_start == date(2026, 12, 12)
-    assert result.batch.period_end == date(2026, 12, 18)
-
-
-def test_contract_profile_has_no_period(session, profile):
-    profile.record_kind = "contract"
-    session.commit()
-    result = do_preview(session, CSV_OK)
-    assert result.batch.period_start is None
-
-
-def _xlsx_with_sheet(sheet_name: str) -> bytes:
-    """產生一張指定表名的 xlsx，用來測表名與推算期間的比對。"""
-    import io
-
-    import openpyxl
-
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = sheet_name
-    ws.append(["客戶信箱", "帳號", "金額", "日期"])
-    ws.append(["alice@example.com", "0012345", "100.00", "2026-04-01"])
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
-
-
-def _stage_xlsx(session, profile, sheet_name, monkeypatch, filename="w.xlsx"):
-    profile.record_kind = "bonus_period"
-    profile.file_kind = "xlsx"
-    profile.sheet_index = -1
-    session.commit()
-    monkeypatch.setattr("app.importing.service.utcnow",
-                        lambda: datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc))
-    return begin_import(session, data=_xlsx_with_sheet(sheet_name), filename=filename,
-                        profile_code=profile.code, actor="robert")
-
-
-def test_sheet_name_matching_the_period_does_not_warn(session, profile, monkeypatch):
-    result = _stage_xlsx(session, profile, "20261212-20261218", monkeypatch)
-    assert result.period_mismatch is None
-
-
-def test_sheet_name_from_another_week_is_reported(session, profile, monkeypatch):
-    # Eda 複製上週的檔忘記改表名，或是下週才補匯上週的檔
-    result = _stage_xlsx(session, profile, "20261205-20261211", monkeypatch)
-    assert result.period_mismatch == (date(2026, 12, 5), date(2026, 12, 11))
-    assert result.batch.period_start == date(2026, 12, 12)  # 仍以推算為準
-
-
-def test_unparseable_sheet_name_is_not_a_mismatch(session, profile, monkeypatch):
-    result = _stage_xlsx(session, profile, "總表", monkeypatch)
-    assert result.period_mismatch is None
-
-
 def test_commit_writes_contracts(session, profile):
     result = do_preview(session, CSV_OK)
     commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
@@ -449,137 +386,6 @@ def test_conflict_overwrites_when_key_is_selected(session, profile):
     assert "contract.overwrite" in {a.action for a in session.query(AuditLog).all()}
 
 
-def test_weekly_row_creates_its_contract(session, profile):
-    # 週表有合約不在總表裡（範本有 24 個這樣的帳號），
-    # 不得因為找不到合約就寫不進去
-    profile.record_kind = "bonus_period"
-    session.commit()
-    result = do_preview(session, CSV_OK)
-    commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
-    assert session.query(Contract).count() == 2
-    assert session.query(BonusPeriod).count() == 2
-
-
-def test_profile_without_record_kind_is_rejected(session, profile):
-    profile.record_kind = ""
-    session.commit()
-    result = do_preview(session, CSV_OK)
-    with pytest.raises(ImportRejected, match="record_kind"):
-        commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
-
-
-# --- 週表（record_kind = bonus_period）的身分是「合約 + 期間」，不是合約 ---
-
-WEEKLY_CSV = (
-    "客戶信箱,帳號,金額,日期,紅利\n"
-    "alice@example.com,0012345,100.00,2026-04-01,10.00\n"
-    "bob@example.com,0012346,50.5,2026-04-02,20.00\n"
-)
-
-
-@pytest.fixture
-def period_profile(session) -> SourceProfile:
-    """週表：每列是某張合約在這一期的發放。"""
-    p = SourceProfile(code="eda_period", name="Eda 週表", file_kind="csv",
-                      header_row=1, record_kind="bonus_period")
-    session.add(p)
-    session.flush()
-    session.add_all(
-        [
-            FieldMapping(profile_code=p.code, source_column="客戶信箱", target_field="email",
-                         transform="email", required=True, sort_order=0),
-            FieldMapping(profile_code=p.code, source_column="帳號", target_field="buy_account",
-                         transform="account_no", sort_order=1),
-            FieldMapping(profile_code=p.code, source_column="金額", target_field="amount_usd",
-                         transform="money", required=True, sort_order=2),
-            FieldMapping(profile_code=p.code, source_column="日期", target_field="trade_date",
-                         transform="date", sort_order=3),
-            FieldMapping(profile_code=p.code, source_column="紅利", target_field="bonus",
-                         transform="money", sort_order=4),
-        ]
-    )
-    session.commit()
-    session.refresh(p)
-    return p
-
-
-def _frozen(monkeypatch, day=15):
-    monkeypatch.setattr("app.importing.service.utcnow",
-                        lambda: datetime(2026, 12, day, 2, 0, tzinfo=timezone.utc))
-
-
-def test_weekly_same_period_same_values_is_seen_not_conflict(session, period_profile, monkeypatch):
-    """週表第二次匯入同一期同樣的數字，應該是「已收過」。
-
-    比對的基準必須是 bonus_period 裡既有的那一筆；拿只裝合約欄位的 baseline
-    去比金額欄，每一列都會變成假衝突，操作者會被訓練成無視衝突。
-    """
-    _frozen(monkeypatch)
-    first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-
-    again = do_preview(session, WEEKLY_CSV + "\n", filename="w-again.csv",
-                       profile_code="eda_period")
-    assert [d.status for d in again.decisions] == [RowStatus.SEEN, RowStatus.SEEN]
-
-
-def test_weekly_changed_amount_is_conflict(session, period_profile, monkeypatch):
-    _frozen(monkeypatch)
-    first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-
-    changed = WEEKLY_CSV.replace(",10.00", ",11.00")
-    second = do_preview(session, changed, filename="w-fix.csv", profile_code="eda_period")
-    assert second.decisions[0].status is RowStatus.CONFLICT
-    assert second.decisions[0].differences == {"bonus": (10_000_000, 11_000_000)}
-
-
-def test_weekly_amount_correction_is_silently_dropped_unless_overwritten(
-    session, period_profile, monkeypatch
-):
-    """Eda 更正金額重寄：沒勾選就保留舊值，勾了就要真的寫進去。
-
-    原本的實作是「這期已經有就 continue」，更正永遠進不來而畫面回報成功。
-    """
-    _frozen(monkeypatch)
-    first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-
-    changed = WEEKLY_CSV.replace(",10.00", ",11.00")
-    second = do_preview(session, changed, filename="w-fix2.csv", profile_code="eda_period")
-    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
-    assert {p.bonus for p in session.query(BonusPeriod).all()} == {10_000_000, 20_000_000}
-
-    third = do_preview(session, changed + "\n", filename="w-fix3.csv", profile_code="eda_period")
-    commit_import(session, third.batch.id, actor=REVIEWER, accept_errors=False,
-                  overwrite_keys={("0012345", "2026-04-01", "2026-12-12")})
-    assert {p.bonus for p in session.query(BonusPeriod).all()} == {11_000_000, 20_000_000}
-    assert "bonus_period.overwrite" in {a.action for a in session.query(AuditLog).all()}
-
-
-def test_weekly_overwrite_does_not_duplicate_the_period_row(session, period_profile, monkeypatch):
-    _frozen(monkeypatch)
-    first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-    changed = WEEKLY_CSV.replace(",10.00", ",11.00")
-    second = do_preview(session, changed, filename="w-fix4.csv", profile_code="eda_period")
-    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False,
-                  overwrite_keys={("0012345", "2026-04-01", "2026-12-12")})
-    assert session.query(BonusPeriod).count() == 2
-
-
-def test_commit_counts_are_reported_for_periods(session, period_profile, monkeypatch):
-    _frozen(monkeypatch)
-    first = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-    again = do_preview(session, WEEKLY_CSV + "\n", filename="w5.csv", profile_code="eda_period")
-    batch = commit_import(session, again.batch.id, actor=REVIEWER, accept_errors=False)
-    log = session.scalars(
-        select(AuditLog).where(AuditLog.object_id == str(batch.id),
-                               AuditLog.action == "import.commit")).one()
-    assert log.detail["rows"]["seen"] == 2
-
-
 def test_contract_inserts_are_batched(session, profile):
     """新合約不得逐列 INSERT。
 
@@ -610,20 +416,6 @@ def test_contract_inserts_are_batched(session, profile):
     assert session.query(Contract).count() == 300
     # 300 ÷ 每批 500 = 1 個 statement，不是 300 個
     assert len(statements) <= 300 // INSERT_CHUNK + 1, f"{len(statements)} 個 INSERT statement"
-
-
-def test_weekly_batch_without_a_period_is_rejected_not_500(session, profile):
-    """migration 之前就存在的 parsed 批次沒有 period_start。
-
-    原本會撞 NOT NULL constraint 丟裸 IntegrityError，使用者看到 500。
-    """
-    batch = do_preview(session, CSV_OK).batch
-    profile.record_kind = "bonus_period"
-    session.execute(text("UPDATE import_batch SET period_start = NULL WHERE id = :i"),
-                    {"i": batch.id})
-    session.commit()
-    with pytest.raises(ImportRejected, match="期間"):
-        commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
 
 
 def test_flash_counts_exclude_unidentifiable_rows(session, profile):
@@ -887,28 +679,6 @@ def test_confirming_the_mapping_twice_replaces_the_rows(session, profile):
 
     assert len(session.scalars(select(RawRecord)).all()) == 2
     assert session.get(ImportBatch, staged.batch.id).ok_rows == 2
-
-
-def test_mapping_does_not_recalculate_the_period(session, weekly_profile, monkeypatch):
-    """週五上傳、週六才做對照時，這批仍然屬於上傳當下那一週。"""
-    import app.importing.service as service
-
-    weekly_profile.record_kind = "bonus_period"
-    session.commit()
-
-    monkeypatch.setattr(
-        service, "utcnow", lambda: datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
-    )
-    staged = do_begin(session, CSV_OK, filename="w.csv", profile_code=weekly_profile.code)
-    frozen = (staged.batch.period_start, staged.batch.period_end)
-
-    monkeypatch.setattr(
-        service, "utcnow", lambda: datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
-    )
-    do_apply(session, staged.batch.id)
-
-    batch = session.get(ImportBatch, staged.batch.id)
-    assert (batch.period_start, batch.period_end) == frozen
 
 
 def test_identity_column_that_is_entirely_blank_does_not_crash(session, profile):
@@ -1201,49 +971,6 @@ def test_lots_added_later_do_not_land_on_an_existing_contract(session, lots_prof
 
     # 第一批整組手數都是空的，照 _write_lots 的規則連列都沒建
     assert session.scalars(select(ContractLots)).all() == []
-
-
-# --- 週表建立的合約不得帶著「這一週的發放金額」 ---
-
-def test_weekly_row_does_not_write_its_payout_into_the_contract(
-    session, period_profile, monkeypatch
-):
-    """bonus / bonus_3pct / entry_cost / subtotal 兩張表都有，意思不一樣。
-
-    contract 上那幾欄是總表算好的對帳值，bonus_period 上那幾欄是這一期實際發的
-    錢。週表建立合約時照著 CONTRACT_COMPARE_FIELDS 全塞，合約列表的「小計」與
-    總表匯出的「紅利」就直接是這一週的發放金額 —— 畫面上看不出哪裡不對。
-    """
-    _frozen(monkeypatch)
-    result = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
-
-    contract = session.scalars(
-        select(Contract).where(Contract.buy_account == "0012345")
-    ).one()
-    period = session.scalars(
-        select(BonusPeriod).where(BonusPeriod.contract_id == contract.id)
-    ).one()
-
-    assert period.bonus == 10_000_000, "這一期的發放金額該落在 bonus_period"
-    assert contract.bonus is None, "合約的對帳欄只有總表填得起，週表填的是別的東西"
-
-
-def test_weekly_row_still_contributes_the_fields_only_it_has(
-    session, period_profile, monkeypatch
-):
-    """排除的只有兩張表同名的那幾欄，週表自己獨有的欄位照寫。
-
-    一律不寫的話，週表有而總表沒有的合約會變成只有身分、什麼都查不到。
-    """
-    _frozen(monkeypatch)
-    result = do_preview(session, WEEKLY_CSV, profile_code="eda_period")
-    commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
-
-    contract = session.scalars(
-        select(Contract).where(Contract.buy_account == "0012345")
-    ).one()
-    assert contract.amount_usd == 100_000_000
 
 
 def test_clearing_the_lots_needs_the_overwrite_box(session, lots_profile):

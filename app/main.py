@@ -12,6 +12,8 @@ from starlette.middleware.sessions import SessionMiddleware
 from app.auth import Forbidden, MustChangePassword, NotAuthenticated
 from app.config import BASE_DIR, get_settings
 from app.routes import auth as auth_routes
+from app.routes import clients as client_routes
+from app.routes import contracts as contract_routes
 from app.routes import data as data_routes
 from app.routes import exports as export_routes
 from app.routes import imports as import_routes
@@ -52,6 +54,10 @@ app.include_router(auth_routes.router)
 app.include_router(import_routes.router)
 app.include_router(mapping_routes.router)
 app.include_router(data_routes.router)
+# 一定要排在 data_routes 後面：/contracts 與 /contracts/export 是它的，先註冊
+# 的先匹配
+app.include_router(contract_routes.router)
+app.include_router(client_routes.router)
 app.include_router(export_routes.router)
 app.include_router(user_routes.router)
 
@@ -63,7 +69,7 @@ async def _redirect_to_login(request: Request, exc: NotAuthenticated):
 
 @app.exception_handler(MustChangePassword)
 async def _redirect_to_password(request: Request, exc: MustChangePassword):
-    return RedirectResponse("/password", status_code=303)
+    return RedirectResponse("/account", status_code=303)
 
 
 @app.exception_handler(Forbidden)

@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}{% if client %}編輯客戶{% else %}新增客戶{% endif %} · Finance List{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/clients">← 回客戶名單</a></p>
+<h1>{% if client %}編輯客戶{% else %}新增客戶{% endif %}</h1>
+{% if client %}
+<p class="hint">客戶編號 <code>{{ client.code }}</code> —— 系統發的，不能改。對外要講哪一位客戶時用它。</p>
+{% else %}
+<p class="hint">建立時系統會自動發一組客戶編號（例如 <code>BKS-A3F9K2</code>）。</p>
+{% endif %}
+
+<div class="card">
+  <form method="post"
+        action="{% if client %}/clients/{{ client.id }}/edit{% else %}/clients{% endif %}"
+        class="row">
+    <label>姓名
+      <input name="name" value="{{ values.get('name') or '' }}" required autofocus maxlength="128">
+    </label>
+    <label>備註
+      <input name="note" value="{{ values.get('note') or '' }}">
+    </label>
+    <button class="primary" type="submit">{% if client %}儲存{% else %}新增{% endif %}</button>
+  </form>
+
+  {% if client %}
+  <p class="hint">
+    改名字會<strong>一併改掉既有合約上的姓名</strong>，改完會告訴你動了幾張。
+    舊名字在系統裡不會留下 —— 要查本來叫什麼，看稽核紀錄。
+  </p>
+  {% else %}
+  <p class="hint">建好之後，去總表建合約時姓名欄的下拉就選得到他了。</p>
+  {% endif %}
+</div>
+{% endblock %}

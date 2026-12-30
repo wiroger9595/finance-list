@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
-from datetime import date
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -47,7 +46,6 @@ from app.models import (
     SourceProfile,
     utcnow,
 )
-from app.periods import parse_period_from_sheet_name, week_period
 
 # 畫面最多畫幾列。原本是 20，但 Eda 的總表就有 24 列，看不完等於沒看到。
 # 名稱與數值來自 2026-12-21-匯入預覽篩選 spec §2.6；同節的 FILTER_SCAN_LIMIT
@@ -109,8 +107,8 @@ def find_committed_duplicate(
 ) -> ImportBatch | None:
     """同一個檔案配同一個來源格式才算重複。
 
-    一個 xlsm 裡有總表與週表兩張工作表，各自是一個 profile、各自是一批不同
-    的資料 —— 只比 sha256 會把第二張表誤判成重複檔案擋掉。
+    同一份檔案可以配不同的來源格式各匯一次（各自是一批不同的資料）——
+    只比 sha256 會把第二次誤判成重複檔案擋掉。
     """
     return session.scalar(
         select(ImportBatch).where(
@@ -126,8 +124,6 @@ class StagedUpload:
     batch: ImportBatch
     # 檔案實際的欄位，對照畫面的左欄
     columns: list[str]
-    # 表名解析得出來、但與推算的期間不一致（警告用，不擋）
-    period_mismatch: tuple[date, date] | None = None
 
 
 def begin_import(
@@ -139,11 +135,7 @@ def begin_import(
     actor: str,
     content_type: str | None = None,
 ) -> StagedUpload:
-    """收下檔案，建一個等待欄位對照的批次。不解析任何資料列。
-
-    期間在這裡就凍結：週五上傳、隔天才做對照與確認時，這批資料仍然屬於
-    上傳當下那一週（spec §3）。
-    """
+    """收下檔案，建一個等待欄位對照的批次。不解析任何資料列。"""
     profile = session.get(SourceProfile, profile_code)
     if profile is None:
         raise ImportRejected(f"找不到來源格式「{profile_code}」。")
@@ -164,15 +156,6 @@ def begin_import(
     except ParserError as exc:
         raise ImportRejected(str(exc)) from exc
 
-    period: tuple[date, date] | None = None
-    period_mismatch: tuple[date, date] | None = None
-    if profile.record_kind == "bonus_period":
-        period = week_period(utcnow())
-        # 表名只拿來比對示警：它是人取的、會忘記改，讀不出來不是錯誤
-        from_name = parse_period_from_sheet_name(parsed.sheet_name or "")
-        if from_name is not None and from_name != period:
-            period_mismatch = from_name
-
     batch = ImportBatch(
         filename=filename,
         file_sha256=file_sha256,
@@ -181,23 +164,19 @@ def begin_import(
         status="awaiting_mapping",
         uploaded_by=actor,
         total_rows=len(parsed.rows),
-        period_start=period[0] if period else None,
-        period_end=period[1] if period else None,
         sheet_name=parsed.sheet_name,
     )
     session.add(batch)
     session.flush()
 
-    # 同一份內容只存一次 —— 一個檔案的兩張工作表是兩個批次，內容是同一份
+    # 同一份內容只存一次 —— 同一個檔案匯兩次（不同來源格式）是兩個批次
     if session.get(ImportFile, file_sha256) is None:
         session.add(
             ImportFile(sha256=file_sha256, content=data, content_type=content_type)
         )
     session.commit()
 
-    return StagedUpload(
-        batch=batch, columns=list(parsed.columns), period_mismatch=period_mismatch
-    )
+    return StagedUpload(batch=batch, columns=list(parsed.columns))
 
 
 def default_pairs(
@@ -360,7 +339,7 @@ def apply_mapping(
     )
     session.commit()
 
-    decisions = classify_for(session, profile, records, batch.period_start)
+    decisions = classify_for(session, records)
     return PreviewResult(
         batch=batch,
         blank_rows_skipped=parsed.blank_rows_skipped,
@@ -422,16 +401,6 @@ def commit_import(
         raise ImportRejected(
             f"找不到來源格式「{batch.profile_code}」—— 它可能已經被刪掉了。"
         )
-    if profile.record_kind not in ("contract", "bonus_period"):
-        raise ImportRejected(
-            f"來源格式「{profile.code}」沒有設定「每列是什麼」（record_kind）。"
-            "請到對照設定頁補上，否則這批資料不知道該寫進合約還是期間發放。"
-        )
-    if profile.record_kind == "bonus_period" and batch.period_start is None:
-        raise ImportRejected(
-            f"批次 #{batch.id} 沒有期間 —— 它是在系統支援期間之前上傳的。"
-            "請重新上傳這個檔案，期間會以上傳當下的那一週計算。"
-        )
 
     batch.status = "committed"
     batch.committed_at = utcnow()
@@ -452,7 +421,7 @@ def commit_import(
         raise
 
     counts = write_records(
-        session, batch, profile, actor=actor, overwrite_keys=overwrite_keys or set()
+        session, batch, actor=actor, overwrite_keys=overwrite_keys or set()
     )
 
     record_action(

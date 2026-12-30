@@ -14,6 +14,8 @@ dependencies = [
     "python-multipart>=0.0.20",
     "itsdangerous>=2.2",
     "pydantic-settings>=2.6",
+    # 頭像上傳後縮成 256×256 PNG，見 app/avatars.py
+    "pillow>=11.0",
     # Turso（libSQL）後端。版本很早期，相容性坑見 app/errors.py 與 app/models.py
     "sqlalchemy-libsql>=0.2",
 ]

@@ -77,7 +77,7 @@ def _import_master(session, rows):
     profile = session.get(SourceProfile, "w-master-t")
     if profile is None:
         profile = SourceProfile(code="w-master-t", name="W 總表", file_kind="xlsx",
-                                header_row=3, record_kind="contract")
+                                header_row=3)
         session.add(profile)
         session.add(FieldMapping(profile_code="w-master-t", source_column="帳 號A",
                                  target_field="buy_account", transform="account_no"))

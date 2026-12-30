@@ -32,6 +32,9 @@ MATRIX: dict[str, set[str]] = {
     "import.upload": {ADMIN, OPERATOR},
     "import.discard": {ADMIN, OPERATOR},
     "mapping.edit": {ADMIN, OPERATOR},
+    # 人工建檔不走兩段式確認，所以它在財務手上就能完成 —— 但只改得動還沒被
+    # 任何批次寫過的合約，而且每次都留稽核
+    "contract.edit": {ADMIN, OPERATOR},
     "import.commit": {ADMIN, REVIEWER},
     "import.void": {ADMIN, REVIEWER},
     "export.confirm": {ADMIN, REVIEWER},

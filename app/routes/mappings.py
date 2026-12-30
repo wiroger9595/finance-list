@@ -20,9 +20,6 @@ from app.importing.parser import EXCEL_KINDS
 
 # 設定頁能選的檔案類型。解析端對應 parser.EXCEL_KINDS，兩邊一起改
 FILE_KINDS = ("csv",) + EXCEL_KINDS
-# 這個來源的每列是什麼。commit 靠它決定寫進 contract 還是 bonus_period
-RECORD_KINDS = ("contract", "bonus_period")
-RECORD_KIND_LABELS = {"contract": "合約（總表）", "bonus_period": "期間發放（週表）"}
 from app.models import FieldMapping, ImportBatch, SourceProfile, User
 from app.web import flash, render
 
@@ -46,8 +43,6 @@ async def list_profiles(request: Request, session: DbSession, user: Annotated[Us
             "profiles": profiles,
             "counts": counts,
             "file_kinds": FILE_KINDS,
-            "record_kinds": RECORD_KINDS,
-            "record_kind_labels": RECORD_KIND_LABELS,
             "user": user,
         },
     )
@@ -64,20 +59,10 @@ async def create_profile(
     sheet_name: Annotated[str, Form()] = "",
     sheet_index: Annotated[str, Form()] = "",
     header_row: Annotated[int, Form()] = 1,
-    record_kind: Annotated[str, Form()] = "contract",
 ):
     code = code.strip()
     if file_kind not in FILE_KINDS:
         flash(request, f"檔案類型只能是 {' / '.join(FILE_KINDS)}。", "error")
-        return RedirectResponse("/mappings", status_code=303)
-    if record_kind not in RECORD_KINDS:
-        flash(
-            request,
-            "「每列是什麼」只能是 "
-            + " / ".join(f"{k}（{RECORD_KIND_LABELS[k]}）" for k in RECORD_KINDS)
-            + "。",
-            "error",
-        )
         return RedirectResponse("/mappings", status_code=303)
     if header_row < 1:
         flash(request, "標題列號要從 1 開始。", "error")
@@ -104,7 +89,6 @@ async def create_profile(
             sheet_name=sheet_name.strip() or None,
             sheet_index=parsed_index,
             header_row=header_row,
-            record_kind=record_kind,
         )
     )
     record_action(
@@ -133,7 +117,6 @@ async def profile_detail(request: Request, session: DbSession, user: Annotated[U
         {
             "profile": profile,
             "transforms": TRANSFORMS,
-            "record_kind_labels": RECORD_KIND_LABELS,
             "committed_count": committed,
             "user": user,
         },
@@ -147,37 +130,25 @@ async def update_profile(
     user: Annotated[User, Depends(require_perm("mapping.edit"))],
     code: str,
     name: Annotated[str, Form()],
-    record_kind: Annotated[str, Form()],
     notes: Annotated[str, Form()] = "",
     is_active: Annotated[str | None, Form()] = None,
 ):
     """改來源格式的設定。
 
-    record_kind 設錯時原本只能刪掉重建，但一旦有匯入批次就刪不掉（FK 指著它）。
-    notes 則一直是個沒有任何地方寫得進去的欄位。
+    名稱與啟用與否改錯時原本只能刪掉重建，但一旦有匯入批次就刪不掉（FK 指著
+    它）。notes 則一直是個沒有任何地方寫得進去的欄位。
     """
     profile = session.get(SourceProfile, code)
     if profile is None:
         flash(request, f"找不到來源格式「{code}」。", "error")
         return RedirectResponse("/mappings", status_code=303)
-    if record_kind not in RECORD_KINDS:
-        flash(
-            request,
-            "「每列是什麼」只能是 "
-            + " / ".join(f"{k}（{RECORD_KIND_LABELS[k]}）" for k in RECORD_KINDS)
-            + "。",
-            "error",
-        )
-        return RedirectResponse(f"/mappings/{code}", status_code=303)
-
     profile.name = name.strip() or profile.name
-    profile.record_kind = record_kind
     profile.notes = notes.strip() or None
     profile.is_active = is_active is not None
     record_action(
         session, actor=user.username, action="profile.update",
         object_type="source_profile", object_id=code,
-        detail={"record_kind": record_kind, "is_active": profile.is_active},
+        detail={"is_active": profile.is_active},
     )
     session.commit()
     flash(request, f"已更新「{profile.name}」的設定。", "success")

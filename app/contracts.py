@@ -7,9 +7,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
 from enum import Enum
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
 # 比對哪些欄位算「內容相同」。合約身分（buy_account / trade_date）不在其中 ——
 # 它們相同是前提，不是比對項目。
@@ -56,19 +55,25 @@ LOTS_FIELDS = (
     "compound_days",
     "compound_lots_subtotal",
 )
-PERIOD_COMPARE_FIELDS = ("bonus", "bonus_7day", "bonus_3pct", "entry_cost", "subtotal", "mt_debit")
+# Eda 在檔案裡用公式算好的值（總表 J～O）。系統自己也會算同樣的東西，收這幾欄
+# 是為了逐列對帳 —— 所以人工建檔**不開放填**：人填進去的對帳值不是來自任何
+# 檔案，拿它去對帳等於自己跟自己對，差異永遠是零。缺的那幾欄等 Eda 的總表
+# 帶進來。
+RECONCILIATION_FIELDS = (
+    "bonus",
+    "bonus_3pct",
+    "bonus_3pct_third",
+    "entry_cost",
+    "subtotal",
+    "amount_twd",
+)
 
-# 週表的列也會建立合約（見 writing.write_records 的 docstring），但它只填得起
-# 自己獨有的那幾欄。
+# 人工建檔的表單開放哪幾欄。身分欄（buy_account / trade_date）不在裡面 ——
+# 新增時另外收，編輯時不給改：改了就是另一張合約。
 #
-# bonus / bonus_3pct / entry_cost / subtotal 兩張表都有，而且**同名不同義**：
-# contract 上那幾欄是總表算好的對帳值，bonus_period 上那幾欄是這一期實際發的錢。
-# 照整份 CONTRACT_COMPARE_FIELDS 塞的話，由週表建立的合約那四欄會變成「這一週
-# 發了多少」—— 而合約列表的小計欄與總表匯出直接顯示它們，看不出哪裡不對。
-#
-# 從兩份清單推導而不是另外手寫一份：日後任一邊新增同名欄位，這裡自動跟上。
-CONTRACT_FIELDS_FROM_PERIOD_ROW = tuple(
-    f for f in CONTRACT_COMPARE_FIELDS if f not in PERIOD_COMPARE_FIELDS
+# 從既有清單推導而不是另外手寫一份：日後 Eda 的檔案多一欄，表單自動跟上。
+MANUAL_ENTRY_FIELDS = tuple(
+    f for f in CONTRACT_COMPARE_FIELDS if f not in RECONCILIATION_FIELDS
 )
 
 
@@ -82,8 +87,8 @@ class RowStatus(Enum):
 @dataclass
 class RowDecision:
     row_number: int
-    # 合約是 (帳號, 進場日)；期間發放多一段期間起日
-    key: tuple[str, ...] | None
+    # 合約身分 (帳號, 進場日)。無法識別的列是 None
+    key: tuple[str, str] | None
     status: RowStatus
     differences: dict[str, tuple[Any, Any]] = field(default_factory=dict)
 
@@ -105,26 +110,11 @@ def contract_key(normalized: dict[str, Any]) -> tuple[str, str] | None:
     return str(account), str(trade_date)
 
 
-def period_key_of(period_start: date) -> Callable[[dict[str, Any]], tuple[str, ...] | None]:
-    """週表的身分是「合約 + 期間」。
-
-    同一張合約每個月都會在週表再出現一次，拿合約當身分的話，第二期的發放會
-    被當成第一期那筆的重複或衝突。
-    """
-
-    def key(normalized: dict[str, Any]) -> tuple[str, ...] | None:
-        base = contract_key(normalized)
-        return None if base is None else (*base, period_start.isoformat())
-
-    return key
-
-
 def classify_rows(
     rows: Iterable[tuple[int, dict[str, Any]]],
     *,
     existing: dict[tuple[str, ...], dict[str, Any]],
     compare_fields: tuple[str, ...],
-    key_of: Callable[[dict[str, Any]], tuple[str, ...] | None] = contract_key,
 ) -> list[RowDecision]:
     """把每一列分成 新增／已收過／衝突／無法識別。
 
@@ -135,7 +125,7 @@ def classify_rows(
     decisions: list[RowDecision] = []
 
     for row_number, values in rows:
-        key = key_of(values)
+        key = contract_key(values)
         if key is None:
             decisions.append(RowDecision(row_number, None, RowStatus.UNIDENTIFIABLE))
             continue

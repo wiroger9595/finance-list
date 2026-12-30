@@ -255,12 +255,14 @@ def test_mail_failure_does_not_create_a_half_dead_account(client, user, session,
 def test_a_flagged_user_is_pushed_to_the_password_page(client, make_user):
     make_user("wendy", role="reviewer", must_change_password=True)
 
-    # 連登入都直接落到改密碼頁，而不是原本要去的地方
-    assert login(client, "wendy").headers["location"] == "/password"
+    # 連登入都直接落到帳號設定頁，而不是原本要去的地方
+    assert login(client, "wendy").headers["location"] == "/account"
     # 其他頁一律被推回來
-    assert client.get("/periods", follow_redirects=False).headers["location"] == "/password"
-    # 改密碼頁本身不能被自己攔住，否則就是無窮迴圈
-    assert client.get("/password").status_code == 200
+    assert client.get("/periods", follow_redirects=False).headers["location"] == "/account"
+    # 那一頁本身不能被自己攔住，否則就是無窮迴圈
+    page = client.get("/account")
+    assert page.status_code == 200
+    assert "被系統管理員重設過" in page.text
 
 
 def test_changing_the_password_releases_the_user(client, make_user, session):
@@ -282,3 +284,225 @@ def test_logout_works_even_when_flagged(client, make_user):
     make_user("wendy", role="reviewer", must_change_password=True)
     login(client, "wendy")
     assert client.post("/logout", follow_redirects=False).headers["location"] == "/login"
+
+
+# ─── 帳號設定（點導覽列上自己的名字）────────────────────────────────────
+
+def test_the_account_page_shows_who_you_are(client, make_user):
+    # make_user 會把 display_name 設成 username.title()，也就是 Wendy
+    make_user("wendy", role="reviewer", email="wendy@example.com")
+    login(client, "wendy")
+
+    page = client.get("/account").text
+    assert "帳號設定" in page
+    assert "wendy" in page and "Wendy" in page
+    assert "wendy@example.com" in page
+    assert "審核主管" in page          # 角色寫中文，不是 reviewer
+
+
+def test_the_account_page_does_not_let_you_edit_your_own_email(client, make_user):
+    """email 是重設密碼連結的收件地址 —— 自己改得了就等於自己接管得了帳號。"""
+    make_user("wendy", role="reviewer", email="wendy@example.com")
+    login(client, "wendy")
+
+    page = client.get("/account").text
+    assert 'name="email"' not in page
+    # 唯讀要講出理由，否則看到的人只會以為是還沒做
+    assert "找系統管理員" in page
+
+
+def test_your_own_name_in_the_nav_goes_to_the_account_page(client, user):
+    login(client)
+    assert 'href="/account"' in client.get("/contracts").text
+
+
+# ─── 自己改名稱與頭像 ────────────────────────────────────────────────────
+
+def _png(size=(400, 400), color="red") -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _upload_avatar(client, data=None):
+    return client.post(
+        "/account/avatar",
+        files={"avatar": ("me.png", data if data is not None else _png(), "image/png")},
+        follow_redirects=False,
+    )
+
+
+def test_you_can_rename_yourself(client, user, session):
+    login(client)
+    response = client.post("/account/name", data={"display_name": "羅伯特"},
+                           follow_redirects=False)
+    assert response.headers["location"] == "/account"
+
+    session.expire_all()
+    assert session.get(User, user.id).display_name == "羅伯特"
+    # 導覽列立刻跟著改 —— 那是使用者唯一會注意到的地方
+    assert "羅伯特" in client.get("/contracts").text
+
+
+def test_a_blank_name_is_refused(client, user, session):
+    login(client)
+    client.post("/account/name", data={"display_name": "   "})
+    session.expire_all()
+    assert session.get(User, user.id).display_name == "Robert"
+
+
+def test_renaming_yourself_is_audited(client, user, session):
+    """留痕記的是 username，名字改掉之後畫面上的人名會對不起來。"""
+    login(client)
+    client.post("/account/name", data={"display_name": "羅伯特"})
+
+    logged = session.scalars(
+        select(AuditLog).where(AuditLog.action == "user.display_name_changed")
+    ).one()
+    assert logged.detail == {"from": "Robert", "to": "羅伯特"}
+
+
+def test_you_cannot_rename_your_login_or_your_email(client, user, session):
+    """username 是登入身分、email 是重設連結的收件地址 —— 都不該自己改得了。"""
+    login(client)
+    client.post("/account/name",
+                data={"display_name": "羅伯特", "username": "someone_else",
+                      "email": "attacker@example.com"})
+
+    session.expire_all()
+    fresh = session.get(User, user.id)
+    assert fresh.username == "robert"
+    assert fresh.email != "attacker@example.com"
+
+
+def test_uploading_an_avatar_stores_it_and_bumps_the_version(client, user, session):
+    from app.models import UserAvatar
+
+    login(client)
+    assert _upload_avatar(client).headers["location"] == "/account"
+
+    session.expire_all()
+    fresh = session.get(User, user.id)
+    assert fresh.has_avatar
+    assert len(fresh.avatar_token) == 16
+    stored = session.get(UserAvatar, user.id)
+    assert stored.content_type == "image/png"
+    assert len(stored.content) > 0
+
+
+def test_the_avatar_shows_up_in_the_nav(client, user, session):
+    login(client)
+    _upload_avatar(client)
+    session.expire_all()
+
+    token = session.get(User, user.id).avatar_token
+    assert f'src="/account/avatar/{user.id}/{token}"' in client.get("/contracts").text
+
+
+def test_the_url_changes_when_the_picture_does(client, user, session):
+    """固定網址配瀏覽器 cache 的話，換完圖看到的還是舊的那張。"""
+    login(client)
+    _upload_avatar(client)
+    session.expire_all()
+    first = session.get(User, user.id).avatar_token
+
+    _upload_avatar(client, _png(color="blue"))
+    session.expire_all()
+    assert session.get(User, user.id).avatar_token != first
+
+
+def test_the_url_stays_put_when_the_picture_does_not(client, user, session):
+    """同一張圖重傳就不該換網址 —— 換了等於叫每個人再抓一次一樣的東西。"""
+    same = _png()
+    login(client)
+    _upload_avatar(client, same)
+    session.expire_all()
+    first = session.get(User, user.id).avatar_token
+
+    _upload_avatar(client, same)
+    session.expire_all()
+    assert session.get(User, user.id).avatar_token == first
+
+
+def test_the_image_itself_comes_back_as_a_png(client, user, session):
+    login(client)
+    _upload_avatar(client)
+    session.expire_all()
+    token = session.get(User, user.id).avatar_token
+
+    response = client.get(f"/account/avatar/{user.id}/{token}")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    assert response.content.startswith(b"\x89PNG")
+
+
+def test_an_avatar_needs_a_login(client, user, session):
+    """頭像是人臉，跟姓名帳號一樣是個資，不該是公開網址。"""
+    login(client)
+    _upload_avatar(client)
+    session.expire_all()
+    token = session.get(User, user.id).avatar_token
+    client.post("/logout")
+
+    response = client.get(f"/account/avatar/{user.id}/{token}",
+                          follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("/login")
+
+
+def test_asking_for_an_avatar_nobody_uploaded_is_a_404(client, user):
+    """404 而不是 200 的空身體 —— 後者會讓 <img> 畫成破圖。"""
+    login(client)
+    assert client.get(f"/account/avatar/{user.id}/whatever").status_code == 404
+
+
+def test_a_bad_upload_says_why_and_changes_nothing(client, user, session):
+    login(client)
+    response = client.post(
+        "/account/avatar",
+        files={"avatar": ("notes.txt", b"this is not a picture", "text/plain")},
+    )
+    assert "不是圖片" in response.text
+
+    session.expire_all()
+    assert session.get(User, user.id).avatar_token is None
+
+
+def test_removing_an_avatar_falls_back_to_the_initials(client, user, session):
+    from app.models import UserAvatar
+
+    login(client)
+    _upload_avatar(client)
+    client.post("/account/avatar/clear")
+
+    session.expire_all()
+    fresh = session.get(User, user.id)
+    assert not fresh.has_avatar
+    assert session.get(UserAvatar, user.id) is None
+    assert fresh.initials == "R"
+    assert ">R<" in client.get("/contracts").text
+
+
+def test_someone_without_a_picture_gets_their_first_letter(client, make_user):
+    make_user("wendy", role="reviewer")
+    login(client, "wendy")
+    page = client.get("/contracts").text
+    assert "avatar initials" in page
+    assert ">W<" in page
+
+
+def test_clearing_an_avatar_nobody_uploaded_leaves_no_trace(client, user, session):
+    """稽核記的是「發生過的事」。本來就沒有頭像，按下移除什麼也沒改，
+    寫一筆 avatar_cleared 只會讓日後翻紀錄的人去找一張不存在的圖。
+    """
+    from app.models import AuditLog
+
+    login(client)
+    client.post("/account/avatar/clear")
+
+    actions = [a.action for a in session.scalars(select(AuditLog))]
+    assert "user.avatar_cleared" not in actions

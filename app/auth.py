@@ -36,7 +36,7 @@ class NotAuthenticated(Exception):
 
 
 class MustChangePassword(Exception):
-    """密碼被 admin 重設過，改掉之前什麼都不能做。由 main.py 導向 /password。"""
+    """密碼被 admin 重設過，改掉之前什麼都不能做。由 main.py 導向 /account。"""
 
 
 class Forbidden(Exception):
@@ -132,7 +132,7 @@ def require_ready_user(user: Annotated[User, Depends(require_user)]) -> User:
     return user
 
 
-# 一般路由用這個。/password 與 /logout 不能用 —— 會被自己的攔截擋成迴圈，
+# 一般路由用這個。/account 與 /logout 不能用 —— 會被自己的攔截擋成迴圈，
 # 它們用底下那個 LoggedInUser
 CurrentUser = Annotated[User, Depends(require_ready_user)]
 LoggedInUser = Annotated[User, Depends(require_user)]

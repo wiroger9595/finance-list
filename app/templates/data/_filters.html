@@ -1,6 +1,6 @@
 {# 篩選列。控制項依 FilterField.kind 產生，兩個頁面共用同一份。
    加一個篩選欄位只要改路由的欄位定義，這裡不用動。 #}
-{% macro filter_bar(fields, values, errors, options, export_path, amount_fields=None, period=None, sections=None) %}
+{% macro filter_bar(fields, values, errors, options, export_path, amount_fields=None, period=None, sections=None, page_sizes=None, per_page=None) %}
 <form class="filters" data-filters autocomplete="off">
   {# period：週表「看哪一段」的起訖。它跟其他欄位不一樣 —— 不只是篩選，還決定
      要算哪一段（沒快照時從總表現算的就是這一段），所以名字是 period/period_end
@@ -36,8 +36,9 @@
     {% elif f.kind == 'select' %}
       <select name="{{ f.name }}">
         <option value="">全部</option>
-        {% for opt in options.get(f.name, []) if opt %}
-        <option value="{{ opt }}" {% if values.get(f.name) == opt|string %}selected{% endif %}>{{ opt }}</option>
+        {# 選項一律是 (值, 顯示文字)：客戶下拉送的是 id 但畫面寫姓名 #}
+        {% for value, label in options.get(f.name, []) %}
+        <option value="{{ value }}" {% if values.get(f.name) == value|string %}selected{% endif %}>{{ label }}</option>
         {% endfor %}
       </select>
     {% elif f.kind == 'date_range' %}
@@ -84,6 +85,21 @@
     <select name="amount_field" data-keep>
       {% for key, label in amount_fields %}
       <option value="{{ key }}" {% if values.get('amount_field') == key %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  {% endif %}
+
+  {% if page_sizes %}
+  {# 每頁幾列。放在這張 form 裡是因為它也要跟著即時篩選一起送回來，而且改筆數
+     本來就該回到第一頁 —— filters.js 重畫時不帶 page，剛好就是第一頁。
+
+     data-keep：按「清除」清的是篩選條件，不是你把每頁設成幾列。 #}
+  <div class="field one">
+    <label>每頁</label>
+    <select name="per_page" data-keep>
+      {% for size in page_sizes %}
+      <option value="{{ size }}" {% if per_page == size %}selected{% endif %}>{{ size }} 列</option>
       {% endfor %}
     </select>
   </div>

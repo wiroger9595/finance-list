@@ -9,14 +9,16 @@ Render 免費方案沒有 Shell，線上開不了帳號，所以這些動作必�
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app import avatars
 from app.audit import record_action
 from app.auth import hash_password, verify_password
-from app.models import User
+from app.models import User, UserAvatar, utcnow
 from app.permissions import ADMIN, ROLE_PERMS
 from app.reset_tokens import make_token, reset_url
 
@@ -226,6 +228,93 @@ def change_own_password(session: Session, user: User, *, old: str, new: str) -> 
         session,
         actor=user.username,
         action="auth.password_changed",
+        object_type="user",
+        object_id=str(user.id),
+    )
+    return user
+
+
+# ─── 自己改自己的（帳號設定頁）──────────────────────────────────────────
+
+# 顯示名稱的長度上限，跟 User.display_name 的欄位寬度一致
+MAX_DISPLAY_NAME = 128
+
+
+def change_own_display_name(session: Session, user: User, new_name: str) -> User:
+    """改自己的顯示名稱。
+
+    不碰 username 也不碰 email：前者是登入用的身分，後者是重設密碼連結的
+    收件地址 —— 自己改得了 email 就等於自己接管得了帳號。那兩個留給 admin。
+
+    留痕：留痕看的是「誰做了什麼」，名字改掉之後 actor 欄位裡的 username
+    還是對的，但畫面上顯示的人名會對不起來，所以要記得住改之前叫什麼。
+    """
+    new_name = new_name.strip()
+    if not new_name:
+        raise UserRejected("顯示名稱不能空白。")
+    if len(new_name) > MAX_DISPLAY_NAME:
+        raise UserRejected(f"顯示名稱最多 {MAX_DISPLAY_NAME} 個字。")
+    if new_name == user.display_name:
+        return user
+
+    old_name, user.display_name = user.display_name, new_name
+    record_action(
+        session,
+        actor=user.username,
+        action="user.display_name_changed",
+        object_type="user",
+        object_id=str(user.id),
+        detail={"from": old_name, "to": new_name},
+    )
+    return user
+
+
+def set_own_avatar(session: Session, user: User, raw: bytes) -> User:
+    """換自己的頭像。raw 是上傳的原始位元組，縮圖與驗證在 avatars 裡做。
+
+    token 是處理後內容的雜湊，網址帶著它 —— 換了圖網址必換（看得到新的），
+    同一張圖重傳網址不變（不用重抓）。
+    """
+    content = avatars.process(raw)
+    token = hashlib.sha256(content).hexdigest()[:16]
+
+    existing = session.get(UserAvatar, user.id)
+    if existing is None:
+        session.add(
+            UserAvatar(user_id=user.id, content=content,
+                       content_type=avatars.CONTENT_TYPE)
+        )
+    else:
+        existing.content = content
+        existing.content_type = avatars.CONTENT_TYPE
+        existing.updated_at = utcnow()
+    user.avatar_token = token
+    record_action(
+        session,
+        actor=user.username,
+        action="user.avatar_changed",
+        object_type="user",
+        object_id=str(user.id),
+        detail={"bytes": len(content), "token": token},
+    )
+    return user
+
+
+def clear_own_avatar(session: Session, user: User) -> User:
+    """拿掉頭像，回到用名字第一個字畫的那個圓。"""
+    existing = session.get(UserAvatar, user.id)
+    # 本來就沒有頭像：什麼也沒改，留痕記的是發生過的事，寫下去只會讓日後
+    # 翻紀錄的人去找一張不存在的圖
+    if existing is None and user.avatar_token is None:
+        return user
+
+    if existing is not None:
+        session.delete(existing)
+    user.avatar_token = None
+    record_action(
+        session,
+        actor=user.username,
+        action="user.avatar_cleared",
         object_type="user",
         object_id=str(user.id),
     )

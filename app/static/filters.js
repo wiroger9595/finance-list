@@ -4,7 +4,8 @@
 // 換掉。「什麼叫符合條件」只有 app/table_filters.py 一份實作 —— 前端自己再寫
 // 一套，畫面與匯出遲早對不起來，而那是最難發現的錯。
 //
-// 這支程式只做三件事：延遲送出、換掉表格、把條件同步到網址與匯出連結。
+// 這支程式只做四件事：延遲送出、換掉表格、把條件同步到網址與匯出連結，
+// 以及換頁（上一頁／下一頁與跳頁下拉）。
 (function () {
   const form = document.querySelector("[data-filters]");
   if (!form) return;
@@ -33,13 +34,18 @@
       const url = new URL(link.href, location.origin);
       const format = url.searchParams.get("format");
       const next = new URLSearchParams(params);
+      // 匯出不分頁 —— 帶著 page 進匯出網址只會讓人以為出的是這一頁
+      next.delete("page");
+      next.delete("per_page");
       next.set("format", format);
       link.href = `${url.pathname}?${next.toString()}`;
     }
   }
 
-  async function refresh() {
-    const params = query();
+  // 不給 params 就從篩選列現讀。換頁是唯一會指定的情況：那組條件來自分頁
+  // 連結，裡面多一個 page —— 而篩選列裡沒有 page，所以改條件自然回到第一頁，
+  // 不必特地把它清掉（在第 7 頁打字卻看到空白就是這樣來的）。
+  async function refresh(params = query()) {
     syncLinks(params);
 
     const request = new URLSearchParams(params);
@@ -68,7 +74,7 @@
 
   function schedule() {
     clearTimeout(timer);
-    timer = setTimeout(refresh, DEBOUNCE_MS);
+    timer = setTimeout(() => refresh(), DEBOUNCE_MS);
   }
 
   // 載入當下就同步一次。使用者可能直接開一個帶條件的網址（書籤、別人傳的
@@ -81,8 +87,30 @@
   syncLinks(query());
 
   form.addEventListener("input", schedule);
-  form.addEventListener("change", refresh);      // 下拉與日期選完就直接送
+  // 包一層而不是直接把 refresh 當 handler：那樣會把 Event 物件當成 params 收下
+  form.addEventListener("change", () => refresh());   // 下拉與日期選完就直接送
   form.addEventListener("submit", (e) => { e.preventDefault(); refresh(); });
+  // 換頁。連結本身是可以直接按的（後端算好 href），這裡攔下來改成只換表格 ——
+  // 整頁重載會把篩選列的游標與捲動位置一起弄掉。分頁列每次重畫都是新節點，
+  // 所以綁在 document 上用委派，不是綁在連結上。
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest("[data-page]");
+    if (!link || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    event.preventDefault();
+    refresh(new URL(link.href, location.origin).searchParams);
+  });
+
+  // 跳頁下拉。跟換頁連結同一條路：同樣是委派（分頁列每次重畫都是新節點），
+  // 同樣只換表格。條件取自網址而不是篩選列 —— 網址每次 refresh 都被
+  // syncLinks 重寫成最新的，而篩選列裡沒有 per_page 以外的分頁參數。
+  document.addEventListener("change", (event) => {
+    const select = event.target.closest("[data-page-jump]");
+    if (!select) return;
+    const params = new URLSearchParams(location.search);
+    params.set("page", select.value);
+    refresh(params);
+  });
+
   form.querySelector("[data-clear]").addEventListener("click", () => {
     form.reset();
     for (const input of form.querySelectorAll("input:not([data-keep])")) input.value = "";

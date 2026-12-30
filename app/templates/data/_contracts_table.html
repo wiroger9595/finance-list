@@ -4,7 +4,7 @@
   <thead><tr>
     <th>進場日期</th><th>買入帳號</th><th>賣出帳號</th><th>姓名</th>
     <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率</th>
-    <th class="num">小計</th><th>已匯出</th>
+    <th class="num">小計</th><th>已匯出</th><th>來源</th>
   </tr></thead>
   <tbody>
   {% for c in rows %}
@@ -12,7 +12,12 @@
     <td>{{ c.trade_date }}</td>
     <td>{{ c.buy_account }}</td>
     <td>{{ c.sell_account or '—' }}</td>
-    <td>{{ c.client_name or '—' }}</td>
+    {# 顯示客戶當下的名字（關聯是客戶編號）—— 客戶改名時所有合約一起跟上。
+       關聯不到的退回檔案原文並標示，那通常是匯入帶進了名單上沒有的人 #}
+    <td>
+      {{ c.display_client }}
+      {%- if c.client_code is none and c.client_name %} <span class="tag parsed" title="這個名字不在客戶名單裡">未關聯</span>{% endif -%}
+    </td>
     <td class="num">{% if c.amount_usd is not none %}{{ c.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
     {# 號數存整數，這裡還原成來源檔的寫法；沒有號數就是出金／平倉那一類 #}
     <td>
@@ -40,12 +45,24 @@
       {{ seen[0] }}<div class="hint">{{ seen[1] }}</div>
       {%- else -%}<span class="not-exported">尚未匯出</span>{%- endif -%}
     </td>
+    {# 手動建的合約還沒被任何一份檔案寫過，所以還能改。被總表覆蓋之後
+       is_manual 自己會變成 false，這個連結跟著消失 #}
+    <td>
+      {%- if c.is_manual -%}
+      <span class="tag parsed">手動</span>
+      {%- if user.can('contract.edit') %} <a href="/contracts/{{ c.id }}/edit">編輯</a>{% endif -%}
+      {%- else -%}<span class="null">匯入</span>{%- endif -%}
+    </td>
     {# 帶著帳號跳去週表：看這張合約這一期（或最近產生的那一期）發了多少 #}
   </tr>
   {% else %}
-  <tr><td colspan="9" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
+  <tr><td colspan="10" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>
 </div>
-<p class="count" data-count>{{ rows | length }} 列{% if truncated %}（只顯示前 {{ limit }} 列）{% endif %}</p>
+{# 分頁列與列數一起放進 data-count：filters.js 換掉的就是這一塊，分在兩處的話
+   篩完只換一半，頁碼會停在上一次的結果 #}
+<div class="count" data-count>
+  {% include "data/_pager.html" %}
+</div>

@@ -44,6 +44,7 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             "export.confirm",
             "export.void",
             "user.manage",
+            "contract.edit",
         }
     ),
     OPERATOR: _VIEW
@@ -54,6 +55,10 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             "import.upload",
             "import.discard",
             "mapping.edit",
+            # 新簽約在總表帶到之前先建檔，是財務的日常。不走兩段式確認 ——
+            # 但它會直接決定週報表發多少錢，所以每一次新增與修改都寫稽核，
+            # 而且下一次重匯時這張合約會以 CONFLICT 出現在審核主管面前
+            "contract.edit",
         }
     ),
     # 審核主管不上傳、不改設定 —— 他只負責按下那幾個不可逆的確認

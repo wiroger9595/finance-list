@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}客戶名單 · Finance List{% endblock %}
+{% block content %}
+<h1>客戶名單</h1>
+<p class="hint">
+  建合約時客戶就是從這份名單選的，打不進去不在名單裡的名字 ——
+  新客戶先在這裡建起來，再去總表建他的合約。
+  每位客戶有一組編號（<code>BKS-A3F9K2</code>），那才是他的身分 —— 所以同名同姓的兩個人可以各自存在。
+</p>
+
+{% if user.can('contract.edit') %}
+<p><a class="button primary" href="/clients/new">＋ 新增客戶</a></p>
+{% endif %}
+
+<div class="scroll" data-table>
+<table>
+  <thead><tr>
+    <th>編號</th><th>姓名</th><th class="num">合約</th><th class="num">金額合計(US$)</th>
+    <th>最早進場</th><th>最近進場</th><th>備註</th>
+    {% if user.can('contract.edit') %}<th>操作</th>{% endif %}
+  </tr></thead>
+  <tbody>
+  {% for row in rows %}
+  <tr>
+    <td class="mono">{{ row.client.code or '—' }}</td>
+    <td>
+      {{ row.client.name }}
+      {%- if row.dup %} <span class="tag parsed" title="名單裡有同名的人，靠編號區分">同名</span>{% endif -%}
+    </td>
+    {# 合約張數連去總表，條件用客戶編號 —— 用姓名的話，兩位同名客戶會互相
+       撈到對方的合約，那正是這套關聯要避免的事 #}
+    <td class="num">
+      {%- if row.stats.get('contracts') -%}
+      <a href="/contracts?client_code={{ row.client.code }}">{{ row.stats.contracts }}</a>
+      {%- else -%}<span class="null">0</span>{%- endif -%}
+    </td>
+    <td class="num">
+      {%- if row.stats.get('amount') is not none -%}
+      {{ row.stats.amount | usd }}
+      {%- else -%}<span class="null">—</span>{%- endif -%}
+    </td>
+    <td>{{ row.stats.get('first') or '—' }}</td>
+    <td>{{ row.stats.get('last') or '—' }}</td>
+    <td class="ellipsis">{{ row.client.note or '' }}</td>
+    {% if user.can('contract.edit') %}
+    <td><a href="/clients/{{ row.client.id }}/edit">編輯</a></td>
+    {% endif %}
+  </tr>
+  {% else %}
+  {# 「操作」欄只有改得動的人看得到，空列的 colspan 要跟著少一格 #}
+  <tr><td colspan="{{ 8 if user.can('contract.edit') else 7 }}" class="empty">名單還是空的。</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="count">{{ rows | length }} 位客戶</p>
+
+<p class="hint">
+  金額只加總美元 —— 每張合約的匯率可能不同，換成台幣再相加是把不同匯率的錢混在一起。
+</p>
+{% endblock %}

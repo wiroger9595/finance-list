@@ -17,13 +17,11 @@ from sqlalchemy.orm import Session
 from app import weekly
 from app.contracts import IDENTITY_FIELDS, contract_key
 from app.models import (
-    BonusPeriod,
     Contract,
     ExportLine,
     ExportRecord,
     ImportBatch,
     RawRecord,
-    SourceProfile,
     WeeklyPayout,
     WeeklyReport,
 )
@@ -87,10 +85,12 @@ def _raw_rows(session: Session) -> list[dict] | None:
     拿它跟資料庫算出來的結果相減，就知道撞號害這一期少發多少。沒有已完成的
     總表批次就回 None —— 那時候不是「沒有碰撞」，是「算不出來」，兩者不能混為一談。
     """
+    # 不再依 record_kind 過濾：週表匯入拔掉之後，committed 的批次就只有總表
+    # 一種。留著那個條件反而是陷阱 —— 它是個沒人再維護的欄位，哪天值不對
+    # 就會靜靜回 None，而 None 的意思是「算不出來」。
     batch_id = session.scalar(
         select(ImportBatch.id)
-        .join(SourceProfile, ImportBatch.profile_code == SourceProfile.code)
-        .where(ImportBatch.status == "committed", SourceProfile.record_kind == "contract")
+        .where(ImportBatch.status == "committed")
         .order_by(ImportBatch.id.desc())
         .limit(1)
     )
@@ -276,16 +276,6 @@ def by_ids(session: Session, report_ids: Iterable[int | None]) -> list[WeeklyRep
             .order_by(WeeklyReport.period_start.desc())
         ).all()
     )
-
-
-def imported_totals(session: Session, period_start: date) -> dict[int, BonusPeriod]:
-    """同一期匯入進來的那份（Eda 的答案），依合約編號擺好給畫面對帳用。"""
-    return {
-        row.contract_id: row
-        for row in session.scalars(
-            select(BonusPeriod).where(BonusPeriod.period_start == period_start)
-        )
-    }
 
 
 def exported_payout_ids(session: Session, period_start: date) -> set[int]:

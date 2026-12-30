@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 import pytest
@@ -1241,3 +1241,214 @@ def test_the_period_is_the_only_date_control_on_the_weekly_page(client, user, da
     assert 'type="date" name="period_end" value="2026-12-25"' in body
 
 
+# ─── 分頁（2026-12-30）──────────────────────────────────────────────────
+
+# 這 35 列全在這一段裡，而且這一段有快照 —— 走的是 SQL 分頁那條路
+MANY_SPAN = "period=2027-02-06&period_end=2027-02-12"
+# 同一批合約的紅利日是 10 號，這一段沒有快照 —— 走的是現算那條路
+ESTIMATE_MANY_SPAN = "period=2027-03-06&period_end=2027-03-12"
+
+
+@pytest.fixture
+def many(session):
+    """35 張合約、35 列發放 —— 比預設的一頁 30 列多五列。
+
+    多出來的五列才是重點：第一頁畫不到它們，而合計、列數、頁碼都得講得出
+    它們還在。兩區的列數刻意不一樣（紅利 20、業績3% 15），合計才分得出是
+    哪一區算錯。
+    """
+    report = WeeklyReport(period_start=date(2027, 2, 6), period_end=date(2027, 2, 12),
+                          rule_version="v1", generated_by="robert", line_count=35,
+                          subtotal_twd=5_000_000_000)
+    session.add(report)
+    session.flush()
+    for i in range(35):
+        # 進場日各自不同：總表按它倒序排，同一天的話分頁切在哪裡就不固定
+        contract = Contract(
+            buy_account=f"9{i:04d}", trade_date=date(2027, 1, 1) - timedelta(days=i),
+            client_name=f"客{i:02d}", amount_usd=100_000_000_000,
+            bonus_day_of_month=10, fx_rate="32.00", rate_coefficient="20", bonus_days=30,
+        )
+        session.add(contract)
+        session.flush()
+        bonus = i < 20
+        session.add(WeeklyPayout(
+            contract_id=contract.id, report_id=report.id,
+            period_start=report.period_start, period_end=report.period_end,
+            section="bonus" if bonus else "perf3",
+            payout_date=date(2027, 2, 9),
+            subtotal=100_000_000 if bonus else 200_000_000,
+            used_fx_rate="32.00", used_rate_coefficient="20",
+        ))
+    session.commit()
+
+
+def test_a_long_list_is_paged_at_thirty_rows(client, user, many):
+    login(client)
+    page = client.get("/contracts").text
+    assert "共 35 列 · 第 1 / 2 頁" in page
+    assert "90029" in page and "90030" not in page
+
+
+def test_the_pager_offers_every_page_in_a_dropdown(client, user, many):
+    """上一頁／下一頁只走得到隔壁 —— 要跳到第 7 頁得按六次。
+
+    下拉一次列出全部頁碼，選了就直接過去，目前這一頁是選起來的那個。
+    """
+    login(client)
+    page = client.get("/contracts").text
+    assert '<select data-page-jump>' in page
+    assert '<option value="1" selected>1</option>' in page
+    assert '<option value="2">2</option>' in page
+    assert '<option value="3">' not in page          # 只有兩頁
+
+
+def test_the_dropdown_marks_the_page_you_are_on(client, user, many):
+    login(client)
+    page = client.get("/contracts?page=2").text
+    assert '<option value="2" selected>2</option>' in page
+    assert '<option value="1">1</option>' in page
+
+
+def test_one_page_needs_no_dropdown(client, user, many):
+    """只有一頁時不畫下拉（列數那行照留）—— 永遠只有一個選項的下拉只是雜訊。"""
+    login(client)
+    page = client.get("/contracts?per_page=50").text
+    assert "data-page-jump" not in page
+
+
+def test_the_second_page_carries_the_rest(client, user, many):
+    login(client)
+    page = client.get("/contracts?page=2").text
+    assert "第 2 / 2 頁" in page
+    assert "90030" in page and "90034" in page
+    assert "90029" not in page
+
+
+def test_the_page_size_can_be_changed(client, user, many):
+    login(client)
+    page = client.get("/contracts?per_page=50").text
+    assert "共 35 列 · 第 1 / 1 頁" in page
+    assert "90034" in page
+
+
+def test_a_page_size_that_is_not_offered_falls_back_to_the_default(client, user, many):
+    """放行任意數字等於留一個把分頁繞過去的後門（per_page=100000）。"""
+    login(client)
+    for bad in ("100000", "0", "-1", "abc"):
+        page = client.get(f"/contracts?per_page={bad}").text
+        assert "第 1 / 2 頁" in page, bad
+        assert "90030" not in page, bad
+
+
+def test_a_page_past_the_end_lands_on_the_last_one(client, user, many):
+    """停在超出去的那一頁只會看到空白，而看的人分不出是網址壞了還是資料沒了。"""
+    login(client)
+    page = client.get("/contracts?page=99").text
+    assert "第 2 / 2 頁" in page
+    assert "90034" in page
+
+
+def test_a_page_that_is_not_a_number_lands_on_the_first(client, user, many):
+    login(client)
+    assert "第 1 / 2 頁" in client.get("/contracts?page=abc").text
+
+
+def test_paging_keeps_the_filter(client, user, many):
+    """換頁連結要帶著目前的條件，否則翻到第二頁就變成沒篩過的全部。"""
+    login(client)
+    page = client.get("/contracts?q=客").text
+    assert 'href="/contracts?q=%E5%AE%A2&amp;page=2"' in page
+
+
+def test_the_weekly_page_is_paged_too(client, user, many):
+    login(client)
+    page = client.get(f"/periods?{MANY_SPAN}").text
+    assert "共 35 列 · 第 1 / 2 頁" in page
+    assert "90030" not in page
+
+
+def test_the_weekly_totals_do_not_move_with_the_page(client, user, many):
+    """合計問的是整段，不是畫面上這 30 列。
+
+    把本頁加一加當成「這一期要發多少錢」，對帳的人會拿它去比 Eda 的合計，
+    然後以為系統少算了錢 —— 少掉的其實在第二頁。
+    """
+    login(client)
+    for page in (client.get(f"/periods?{MANY_SPAN}").text,
+                 client.get(f"/periods?{MANY_SPAN}&page=2").text):
+        assert "35 列，紅利合計 NT$ 2000" in page
+        assert "業績3% NT$ 3000" in page
+        assert "總計 NT$ 5000" in page
+
+
+def test_each_section_counts_the_whole_span_not_the_page(client, user, many):
+    """兩區的標題寫的是整段各有幾列 —— 跟它旁邊那個合計同一個口徑。"""
+    login(client)
+    page = client.get(f"/periods?{MANY_SPAN}").text
+    assert "紅利 <span class=\"hint\">20 列" in page
+    assert "業績 3% <span class=\"hint\">15 列" in page
+
+
+def test_showing_one_section_pages_only_that_section(client, user, many):
+    """選了「只看紅利」就照紅利那 20 列分頁。
+
+    先切完整段再挑一區的話，第二頁全是業績列 —— 選紅利的人會翻到一頁空白。
+    """
+    login(client)
+    page = client.get(f"/periods?{MANY_SPAN}&show=bonus").text
+    assert "共 20 列 · 第 1 / 1 頁" in page
+    assert "90019" in page
+    assert "90020" not in page          # 業績區的第一列
+    # 合計仍然含兩區，而且畫面上要講出來
+    assert "總計 NT$ 5000" in page
+    assert "另一區只是沒印出來" in page
+
+
+def test_an_estimate_is_paged_too(client, user, many):
+    """現算那條路不走 SQL，分頁是在 Python 切的 —— 合計一樣不跟著頁碼走。"""
+    login(client)
+    first = client.get(f"/periods?{ESTIMATE_MANY_SPAN}").text
+    second = client.get(f"/periods?{ESTIMATE_MANY_SPAN}&page=2").text
+    assert "試算" in first
+    assert "共 35 列 · 第 1 / 2 頁" in first
+    assert "共 35 列 · 第 2 / 2 頁" in second
+    assert "90000" in first and "90000" not in second
+
+
+def test_export_is_not_paged(client, user, many):
+    """匯出的目的就是把全部帶走 —— 畫面停在第 2 頁不該讓檔案只剩五列。"""
+    login(client)
+    text = download_contracts(
+        client, format="csv", page="2", per_page="30").content.decode("utf-8-sig")
+    assert "90000" in text and "90034" in text
+
+
+def test_paging_is_not_recorded_as_a_filter(client, user, many, session):
+    """留痕記的是「匯出了哪一批」。page 進去會讓人以為那一批只匯了一頁。"""
+    from app.models import AuditLog
+
+    login(client)
+    download_contracts(client, format="csv", page="2", per_page="30")
+    entry = session.scalars(
+        select(AuditLog).order_by(AuditLog.id.desc())
+    ).first()
+    assert "page" not in str(entry.detail)
+
+
+
+def test_the_empty_client_list_spans_exactly_the_columns_on_screen(client, make_user):
+    """「操作」欄只有改得動的人看得到，空列的 colspan 要跟著少一格。
+
+    多撐一格的話，空名單那行字會被推出表格邊界 —— 而那正是第一次打開這一頁
+    會看到的畫面。
+    """
+    make_user("wendy", role="viewer")
+    login(client, "wendy")
+
+    page = client.get("/clients").text
+    head = page.split("<thead>")[1].split("</thead>")[0]
+    body = page.split("<tbody>")[1].split("</tbody>")[0]
+
+    assert "名單還是空的" in body
+    assert int(body.split('colspan="')[1].split('"')[0]) == head.count("<th")

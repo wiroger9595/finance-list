@@ -57,7 +57,7 @@ W_MASTER_MAPPING = [
 @pytest.fixture
 def w_master(session) -> SourceProfile:
     p = SourceProfile(code="w-master", name="W 總表", file_kind="xlsx",
-                      sheet_name="總表", header_row=3, record_kind="contract")
+                      sheet_name="總表", header_row=3)
     session.add(p)
     session.flush()
     session.add_all([

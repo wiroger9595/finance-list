@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% from "_avatar.html" import avatar %}
+{% block title %}帳號設定 · Finance List{% endblock %}
+{% block content %}
+<div class="card narrow">
+  <h1>帳號設定</h1>
+  {% if user.must_change_password %}
+  <p class="hint">你的密碼被系統管理員重設過。改掉之後才能繼續使用其他頁面。</p>
+  {% endif %}
+
+  <div class="avatar-row">
+    {{ avatar(user, 72) }}
+    <form method="post" action="/account/avatar" enctype="multipart/form-data">
+      <label>頭像
+        <input type="file" name="avatar" accept="image/*" required>
+      </label>
+      <p class="hint">會自動裁成正方形縮到 {{ avatar_size }}×{{ avatar_size }}，上限 {{ max_avatar_mb }} MB。</p>
+      <button type="submit">上傳</button>
+    </form>
+  </div>
+  {% if user.has_avatar %}
+  <form method="post" action="/account/avatar/clear">
+    <button type="submit" class="link danger">移除頭像</button>
+  </form>
+  {% endif %}
+
+  <h2>顯示名稱</h2>
+  <form method="post" action="/account/name">
+    <label>畫面上顯示的名字
+      <input type="text" name="display_name" value="{{ user.display_name }}"
+             maxlength="{{ max_display_name }}" required>
+    </label>
+    <button type="submit">更新名稱</button>
+  </form>
+
+  <h2>帳號資料</h2>
+  <dl class="meta">
+    <dt>帳號</dt><dd class="mono">{{ user.username }}</dd>
+    <dt>email</dt><dd>{{ user.email or '—' }}</dd>
+    <dt>角色</dt><dd>{{ role_names.get(user.role, user.role) }}</dd>
+    <dt>建立</dt><dd>{{ user.created_at | dt }}</dd>
+  </dl>
+  {# email 是重設密碼連結的收件地址，自己改得了就等於自己接管得了帳號 ——
+     要改找系統管理。這句話要寫出來，不然看到唯讀的人只會以為是還沒做 #}
+  <p class="hint">帳號與 email 要改請找系統管理員 —— email 是重設密碼連結的收件地址。</p>
+
+  <h2>修改密碼</h2>
+  <form method="post" action="/password">
+    <label>目前的密碼<input type="password" name="old_password" autocomplete="current-password" required></label>
+    <label>新密碼<input type="password" name="new_password" autocomplete="new-password" minlength="{{ min_password_length }}" required></label>
+    <p class="hint">至少 {{ min_password_length }} 個字元，而且不能跟舊的一樣。</p>
+    <button type="submit">更新密碼</button>
+  </form>
+</div>
+{% endblock %}

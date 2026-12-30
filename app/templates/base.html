@@ -7,10 +7,12 @@
 <link rel="stylesheet" href="/static/app.css?v={{ static_version }}">
 </head>
 <body>
+{% from "_avatar.html" import avatar %}
 {% if user %}
 <nav>
   <a class="brand" href="/imports">Finance List</a>
   <a href="/contracts" class="{% if request.url.path.startswith('/contracts') %}on{% endif %}">總表</a>
+  <a href="/clients" class="{% if request.url.path.startswith('/clients') %}on{% endif %}">客戶</a>
   <a href="/periods" class="{% if request.url.path.startswith('/periods') %}on{% endif %}">週表</a>
   <a href="/imports" class="{% if request.url.path.startswith('/imports') %}on{% endif %}">匯入紀錄</a>
   <a href="/exports" class="{% if request.url.path.startswith('/exports') %}on{% endif %}">匯出紀錄</a>
@@ -21,7 +23,7 @@
   <a href="/users" class="{% if request.url.path.startswith('/users') %}on{% endif %}">帳號管理</a>
   {% endif %}
   <span class="spacer"></span>
-  <a href="/password" class="who">{{ user.display_name }}</a>
+  <a href="/account" class="who {% if request.url.path == '/account' %}on{% endif %}">{{ avatar(user) }}{{ user.display_name }}</a>
   <form method="post" action="/logout"><button class="link">登出</button></form>
 </nav>
 {% endif %}
