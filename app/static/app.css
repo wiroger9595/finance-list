@@ -36,6 +36,10 @@ main { max-width: 1180px; margin: 0 auto; padding: 24px; }
 h1 { font-size: 21px; margin: 0 0 4px; }
 h1 small { color: var(--muted); font-weight: 400; font-size: 14px; }
 h2 { font-size: 15px; margin: 24px 0 8px; }
+/* 週表的分區標題。要比 h2 小：h2 是「哪一期」，h3 是那一期底下的紅利／業績
+   兩區，瀏覽器預設的 h3 反而比 h2 大，看起來像兩個並排的頁面 */
+h3 { font-size: 14px; margin: 20px 0 6px; }
+h3 .hint { font-weight: 400; margin-left: 6px; }
 .crumb { margin: 0 0 12px; }
 .crumb a, a { color: var(--accent); }
 .hint { color: var(--muted); font-size: 13px; margin: 8px 0 0; }

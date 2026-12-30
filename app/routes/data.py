@@ -148,10 +148,10 @@ def _chosen_amount_field(raw) -> str:
 def _filter_values(raw) -> dict[str, str]:
     """留痕用的篩選條件。
 
-    format 與 amount_field 在 detail 裡單獨記了，partial 是畫面自己的事，
-    三個都不是篩選條件。
+    format 與 amount_field 在 detail 裡單獨記了，partial 與 show 是畫面自己的
+    事（show 只決定畫面上顯示哪一區，匯出兩區都出），四個都不是篩選條件。
     """
-    skip = ("format", "partial", "amount_field")
+    skip = ("format", "partial", "amount_field", "show")
     return {key: value for key, value in raw.items() if key not in skip}
 
 
@@ -565,31 +565,63 @@ async def export_contracts(
     return _download(body, fmt=format, file_name=record.file_name)
 
 
-def _section_totals(rows) -> dict[str, int]:
-    """紅利區、業績3% 區與兩者的總計。
+# 畫面上顯示哪一區，空字串＝兩區都顯示。
+#
+# **只管畫面，不進匯出**：匯出的是要上傳 CRM 的一批錢，看畫面時順手選了
+# 「只看紅利」就少匯掉業績那一半的話，沒有人會在 CSV 上發現。（使用者決定，2026-12-30）
+SECTION_VIEWS = (("", "全部"), (weekly.BONUS, "紅利"), (weekly.PERF3, "業績 3%"))
+
+
+def _chosen_section(raw) -> str:
+    """網址上的 show。不認得的值一律當「全部」，不要空白一片。"""
+    chosen = raw.get("show") or ""
+    return chosen if any(chosen == key for key, _ in SECTION_VIEWS) else ""
+
+
+def _sections(rows, shown: str = "") -> dict:
+    """拆成紅利區與業績3% 區：各自的列、各自的合計，以及兩者的總計。
 
     分開加而不是只給一個總數：Eda 的週表上是三格（紅利合計、業績3%合計、
     紅利+業績總計），畫面只印一個數字的話，對帳的人會拿它去比她的「紅利合計」，
     然後以為系統多算了錢 —— 多出來的其實是業績區，她自己的總計也含著它。
+
+    列也在這裡分好而不是丟給模板用 selectattr 篩：section 的值是 weekly 定義的
+    常數，模板寫死 'bonus' 字串的話，改常數不會有人發現。shown 要比對同一組
+    常數，所以「這一區印不印」的布林也在這裡算完才給模板。
     """
-    bonus = sum(r.subtotal or 0 for r in rows if r.section == weekly.BONUS)
-    perf3 = sum(r.subtotal or 0 for r in rows if r.section == weekly.PERF3)
+    bonus_rows = [r for r in rows if r.section == weekly.BONUS]
+    perf3_rows = [r for r in rows if r.section == weekly.PERF3]
+    bonus = sum(r.subtotal or 0 for r in bonus_rows)
+    perf3 = sum(r.subtotal or 0 for r in perf3_rows)
+    show_bonus = shown in ("", weekly.BONUS)
+    show_perf3 = shown in ("", weekly.PERF3)
     return {
+        "weekly_bonus_rows": bonus_rows,
+        "weekly_perf3_rows": perf3_rows,
         "weekly_bonus_subtotal": bonus,
         "weekly_perf3_subtotal": perf3,
         "weekly_subtotal": bonus + perf3,
+        "show_bonus": show_bonus,
+        "show_perf3": show_perf3,
+        # 畫面上實際印幾列。兩區都開時用 rows 本身而不是兩邊相加：相加會把
+        # section 不是這兩個常數的列靜靜吃掉，底下的列數就跟表格對不起來
+        "weekly_shown_rows": (
+            len(rows) if show_bonus and show_perf3
+            else len(bonus_rows if show_bonus else perf3_rows)
+        ),
     }
 
 
 @router.get("/periods")
 async def list_periods(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("data.view"))]):
-    """系統從總表算出來的發放。
+    """系統從總表算出來的發放，分紅利與業績3% 兩區印。
 
-    這一頁只有一張表。Eda 的週表工作表匯進來的那一份（bonus_period）不再
-    並排顯示 —— 兩張來源不同的表擺在一起，對帳時分得清，但平常看的人會不
-    確定「要發的錢」是哪一張，而那個不確定比對帳方便更貴。
+    兩區都是同一份算出來的東西。Eda 的週表工作表匯進來的那一份（bonus_period）
+    不再並排顯示 —— 兩張**來源不同**的表擺在一起，對帳時分得清，但平常看的人
+    會不確定「要發的錢」是哪一張，而那個不確定比對帳方便更貴。
     """
     amount_field = _chosen_amount_field(request.query_params)
+    shown = _chosen_section(request.query_params)
     chosen, chosen_end = _chosen_period(session, request.query_params)
     stmt, errors = _weekly_query(request.query_params, chosen, chosen_end, amount_field)
     rows = session.scalars(stmt.limit(LIST_LIMIT)).all()
@@ -619,11 +651,15 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
             "values": {
                 **dict(request.query_params),
                 "amount_field": amount_field,
+                # 正規化過的才填回去：網址被亂改時下拉要停在「全部」，跟實際
+                # 畫到的東西一致
+                "show": shown,
             },
             "options": _bonus_day_options(session),
             "limit": LIST_LIMIT, "truncated": len(rows) == LIST_LIMIT,
             "export_path": "/periods/export",
             "amount_fields": list(crm.AMOUNT_FIELDS.items()),
+            "section_views": SECTION_VIEWS,
             "default_amount_field": crm.DEFAULT_AMOUNT_FIELD,
             "twd_fields": crm.TWD_FIELDS,
             # 「出過沒」是針對目前選的金額欄問的，換一個金額欄答案就不一樣
@@ -636,7 +672,7 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
             "weekly_period": chosen,
             "weekly_period_end": chosen_end,
             "weekly_reports": reports,
-            **_section_totals(rows),
+            **_sections(rows, shown),
         },
     )
 

@@ -1,6 +1,6 @@
 {# 篩選列。控制項依 FilterField.kind 產生，兩個頁面共用同一份。
    加一個篩選欄位只要改路由的欄位定義，這裡不用動。 #}
-{% macro filter_bar(fields, values, errors, options, export_path, amount_fields=None, period=None) %}
+{% macro filter_bar(fields, values, errors, options, export_path, amount_fields=None, period=None, sections=None) %}
 <form class="filters" data-filters autocomplete="off">
   {# period：週表「看哪一段」的起訖。它跟其他欄位不一樣 —— 不只是篩選，還決定
      要算哪一段（沒快照時從總表現算的就是這一段），所以名字是 period/period_end
@@ -59,6 +59,22 @@
     {% endfor %}
   </div>
   {% endfor %}
+
+  {% if sections %}
+  {# 「畫面上看哪一區」，不是篩選條件 —— 選了只看紅利，按匯出出的還是整段
+     （紅利＋業績3%）。匯出是要上傳 CRM 的一批錢，因為看畫面時順手選了一區
+     就少匯一半，沒有人會在 CSV 上發現。（使用者決定，2026-12-30）
+
+     data-keep：按「清除」清的是篩選條件，不是你正在看哪一區。 #}
+  <div class="field one">
+    <label>顯示</label>
+    <select name="show" data-keep>
+      {% for key, label in sections %}
+      <option value="{{ key }}" {% if values.get('show', '') == key %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  {% endif %}
 
   {% if amount_fields %}
   {# 匯出的是 CRM 出入金格式，金額取哪一欄由這裡決定。data-keep：按「清除」時

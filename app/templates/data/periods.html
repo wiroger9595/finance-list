@@ -11,7 +11,8 @@
 {# 試算狀態不給匯出：沒定案的數字變成檔案流出去，對不回任何一份快照 #}
 {{ filter_bar(fields, values, errors, options, None if estimated else export_path,
               amount_fields,
-              period={'period': weekly_period, 'period_end': weekly_period_end}) }}
+              period={'period': weekly_period, 'period_end': weekly_period_end},
+              sections=section_views) }}
 {% include "data/_weekly_table.html" %}
 
 <p class="hint">

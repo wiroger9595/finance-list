@@ -18,13 +18,6 @@
   {%- if not loop.last %}、{% endif %}
   {%- endfor %}
 </p>
-{% for r in weekly_reports if r.collision_contracts %}
-<p class="hint warn">
-  {{ r.period_start }}～{{ r.period_end }} 有 {{ r.collision_contracts }} 列因為「買入帳號＋進場日」撞號被合併 ——
-  撞號的是不同的錢，所以這一段的金額<strong>不完整、會少發</strong>。
-  已請 Eda 在總表加一欄不重複的列編號（docs/eda-問題清單.md A0）。
-</p>
-{% endfor %}
 {% else %}
 {# 還沒產生快照時下面顯示的是現算的結果，不是空白 —— 但要講清楚它還沒定案 #}
 <p class="hint warn">
@@ -32,32 +25,72 @@
   總表之後再改，這些數字就會跟著變。按「匯出」會先把這一段定案再產檔。
 </p>
 {% endif %}
+{% for r in weekly_reports if r.collision_contracts %}
+<p class="hint warn">
+  {{ r.period_start }}～{{ r.period_end }} 有 {{ r.collision_contracts }} 列因為「買入帳號＋進場日」撞號被合併 ——
+  撞號的是不同的錢，所以這一段的金額<strong>不完整、會少發</strong>。
+  已請 Eda 在總表加一欄不重複的列編號（docs/eda-問題清單.md A0）。
+</p>
+{% endfor %}
 </div>
 
-{# 系統從總表算出來的發放。
-
-   **一張表裡有兩種幣別**：紅利、3%/3、業績3%、進場耗損、小計是台幣，
-   MT扣帳是美元。表頭要寫出來，不然兩欄並排看起來像同一種錢 —— 匯出時
-   台幣那幾欄會換成美元，換算規則見頁面下方。 #}
-<div class="scroll" data-table>
-<table>
-  <thead><tr>
-    <th>發放日</th><th>進場日期</th><th>買入帳號</th><th>姓名</th>
-    <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率／係數</th>
-    <th class="num">紅利(NT$)</th><th class="num">3%/3(NT$)</th>
-    <th class="num">業績3%(NT$)</th><th class="num">進場耗損(NT$)</th>
-    <th class="num">小計(NT$)</th><th class="num">MT扣帳(US$)</th>
-    <th>對帳</th>
-  </tr></thead>
-  <tbody>
-  {% for p in weekly_rows %}
-  <tr>
-    {# 不標 section：哪一列是業績，看數字落在「業績3%(NT$)」那一欄就知道 #}
+{# 兩區共用的那幾格。寫成 macro 而不是複製一份：兩張表的「誰、多少錢」永遠
+   是同一件事，複製之後改一邊忘了另一邊，畫面上同一個客戶會長得不一樣。
+   exported_map 用參數傳進來，不靠 context —— macro 看得到 context 這件事
+   在 {% from %} 匯入時就不成立，留著當陷阱不值得。 #}
+{% macro client_cells(p) -%}
     <td>{{ p.payout_date }}</td>
     <td>{{ p.contract.trade_date }}</td>
     <td>{{ p.contract.buy_account }}</td>
     <td>{{ p.contract.client_name or '—' }}</td>
     <td class="num">{% if p.contract.amount_usd is not none %}{{ p.contract.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
+{%- endmacro %}
+
+{% macro twd_cell(value) -%}
+    <td class="num">{% if value is not none %}{{ value | twd }}{% else %}<span class="null">—</span>{% endif %}</td>
+{%- endmacro %}
+
+{# 這一列的目前金額欄出過沒。問的是 export_line，所以換一個金額欄答案就
+   不一樣 —— 小計出過不代表 MT 扣帳出過 #}
+{% macro exported_cell(p, exported_map) -%}
+    <td>
+      {%- set out = exported_map.get(p.id) -%}
+      {%- if out -%}<span class="ok">{{ out[0] }}</span><div class="hint">{{ out[1] }}</div>
+      {%- else -%}<span class="null">尚未匯出</span>{%- endif -%}
+    </td>
+{%- endmacro %}
+
+{# 系統從總表算出來的發放，照 Eda 的週表分兩區印。
+
+   分成兩張表而不是一張表排兩段：兩區的金額欄互斥（紅利列沒有業績3%、業績列
+   沒有紅利與 MT 扣帳），擺在同一張表裡有一半的格子永遠是「—」，而那幾欄正是
+   對帳的人要看的。欄位各自只留該區有的，兩張表就跟 Eda 的兩段對得起來。
+
+   兩張表包在同一個 data-table 底下：filters.js 用 querySelector 找標記，只換
+   第一個 —— 分成兩個標記的話，篩選之後業績表會停在舊資料。
+
+   show_bonus / show_perf3 是篩選列「顯示」選的，只決定這一區印不印 —— 列本身
+   沒有被篩掉，匯出照樣兩區都出。 #}
+<div data-table>
+
+{% if show_bonus %}
+{# **一張表裡有兩種幣別**：紅利、3%/3、小計是台幣，MT扣帳是美元。表頭要寫出來，
+   不然兩欄並排看起來像同一種錢 —— 匯出時台幣那幾欄會換成美元，換算規則見頁面
+   下方。 #}
+<h3>紅利 <span class="hint">{{ weekly_bonus_rows | length }} 列{%- if weekly_bonus_rows %}，合計 NT$ {{ weekly_bonus_subtotal | twd }}{% endif %}</span></h3>
+<div class="scroll">
+<table>
+  <thead><tr>
+    <th>發放日</th><th>進場日期</th><th>買入帳號</th><th>姓名</th>
+    <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率／係數</th>
+    <th class="num">紅利(NT$)</th><th class="num">3%/3(NT$)</th>
+    <th class="num">小計(NT$)</th><th class="num">MT扣帳(US$)</th>
+    <th>對帳</th>
+  </tr></thead>
+  <tbody>
+  {% for p in weekly_bonus_rows %}
+  <tr>
+    {{ client_cells(p) }}
     <td>
       {%- if p.contract.bonus_day_of_month is not none -%}
       每月 {{ '%02d' % p.contract.bonus_day_of_month }} 號
@@ -70,24 +103,62 @@
       {%- if p.used_rate_coefficient %}<div class="hint">係數 {{ p.used_rate_coefficient }}</div>{% endif -%}
       {%- if p.contract.override_fx_rate %}<div class="hint">人工指定（檔案 {{ p.contract.fx_rate or '—' }}）</div>{% endif -%}
     </td>
-    {% for value in (p.bonus, p.bonus_3pct_third, p.bonus_3pct, p.entry_cost, p.subtotal) %}
-    <td class="num">{% if value is not none %}{{ value | twd }}{% else %}<span class="null">—</span>{% endif %}</td>
-    {% endfor %}
+    {{ twd_cell(p.bonus) }}{{ twd_cell(p.bonus_3pct_third) }}{{ twd_cell(p.subtotal) }}
     <td class="num">{% if p.mt_debit is not none %}{{ p.mt_debit | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
-    {# 這一列的目前金額欄出過沒。問的是 export_line，所以換一個金額欄答案就
-       不一樣 —— 小計出過不代表 MT 扣帳出過 #}
-    <td>
-      {%- set out = exported_map.get(p.id) -%}
-      {%- if out -%}<span class="ok">{{ out[0] }}</span><div class="hint">{{ out[1] }}</div>
-      {%- else -%}<span class="null">尚未匯出</span>{%- endif -%}
-    </td>
+    {{ exported_cell(p, exported_map) }}
   </tr>
   {% else %}
-  <tr><td colspan="14" class="empty">
-    這段期間還沒有產生過快照，或目前的篩選條件下沒有資料。
+  <tr><td colspan="12" class="empty">
+    這段期間沒有紅利列，或目前的篩選條件下沒有資料。
   </td></tr>
   {% endfor %}
   </tbody>
 </table>
 </div>
-<p class="count">{{ weekly_rows | length }} 列{% if weekly_rows | length == limit %}（只顯示前 {{ limit }} 列）{% endif %}</p>
+{% endif %}
+
+{% if show_perf3 %}
+{# 業績區全是台幣：這一區沒有 MT 扣帳，來源檔那一格就是空的 #}
+<h3>業績 3% <span class="hint">{{ weekly_perf3_rows | length }} 列{%- if weekly_perf3_rows %}，合計 NT$ {{ weekly_perf3_subtotal | twd }}{% endif %}</span></h3>
+<div class="scroll">
+<table>
+  <thead><tr>
+    <th>發放日</th><th>進場日期</th><th>買入帳號</th><th>姓名</th>
+    <th class="num">金額(US$)</th><th class="num">匯率</th>
+    <th class="num">業績3%(NT$)</th><th class="num">進場耗損(NT$)</th>
+    <th class="num">小計(NT$)</th>
+    <th>對帳</th>
+  </tr></thead>
+  <tbody>
+  {% for p in weekly_perf3_rows %}
+  <tr>
+    {{ client_cells(p) }}
+    <td class="num">
+      {{ p.used_fx_rate }}
+      {%- if p.contract.override_fx_rate %}<div class="hint">人工指定（檔案 {{ p.contract.fx_rate or '—' }}）</div>{% endif -%}
+    </td>
+    {{ twd_cell(p.bonus_3pct) }}{{ twd_cell(p.entry_cost) }}{{ twd_cell(p.subtotal) }}
+    {{ exported_cell(p, exported_map) }}
+  </tr>
+  {% else %}
+  <tr><td colspan="10" class="empty">
+    這段期間沒有業績列，或目前的篩選條件下沒有資料。
+  </td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+
+{# 擺在 data-table 裡面：留在外面的話篩選完它不會跟著換，底下的總列數會跟上面
+   兩區的列數加不起來。
+
+   藏起一區時要講「匯出仍含兩區」：匯出按鈕在上面那張篩選列裡，選了「只看紅利」
+   之後按下去出的還是整段，不寫出來會以為檔案跟畫面一樣只有一區。 #}
+<p class="count">
+  {{ weekly_shown_rows }} 列{% if weekly_rows | length == limit %}（只顯示前 {{ limit }} 列）{% endif %}
+  {%- if not (show_bonus and show_perf3) %}
+  （這一段共 {{ weekly_rows | length }} 列，另一區只是沒印出來；匯出仍含兩區）
+  {%- endif %}
+</p>
+</div>
