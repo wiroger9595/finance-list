@@ -1,0 +1,229 @@
+"""統計頁的數字。
+
+釘死三件最容易悄悄錯掉的事：快照上的台幣有沒有換回美元、週表還沒產到的那
+一段有沒有被當成 0、以及四張圖的合計彼此對不對得起來。
+"""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import pytest
+
+from app import stats
+from app.models import Client, Contract, WeeklyPayout, WeeklyReport
+
+USD = 1_000_000  # micros
+
+
+def payout(contract_id, day, *, subtotal, fx="31.0", mt=None, report_id=1,
+           bonus=None, perf3=None, third=None, cost=None):
+    """一列發放。金額給的是台幣元，比照快照存成 micros。"""
+    return WeeklyPayout(
+        contract_id=contract_id, period_start=day, period_end=day,
+        section="bonus", payout_date=day,
+        bonus=bonus and bonus * USD, bonus_3pct=perf3 and perf3 * USD,
+        bonus_3pct_third=third and third * USD, entry_cost=cost and cost * USD,
+        subtotal=subtotal * USD, mt_debit=mt and mt * USD,
+        used_fx_rate=fx, report_id=report_id,
+    )
+
+
+@pytest.fixture
+def filled(session):
+    """兩位客戶、三張合約、一期快照（產到 12/18 為止）。"""
+    session.add_all([
+        Client(code="BKS-AAA111", name="陳○明"),
+        Client(code="BKS-BBB222", name="林○華"),
+    ])
+    session.add_all([
+        Contract(id=1, buy_account="50001", trade_date=date(2026, 12, 2),
+                 amount_usd=100_000 * USD, client_code="BKS-AAA111"),
+        Contract(id=2, buy_account="50002", trade_date=date(2026, 12, 9),
+                 amount_usd=60_000 * USD, client_code="BKS-BBB222"),
+        # 沒有客戶編號 —— 排行要把它單獨列出來，不併進「其他」
+        Contract(id=3, buy_account="50003", trade_date=date(2026, 12, 16),
+                 amount_usd=40_000 * USD, client_code=None),
+    ])
+    session.add(WeeklyReport(id=1, period_start=date(2026, 12, 12),
+                             period_end=date(2026, 12, 18),
+                             rule_version="v1", generated_by="robert"))
+    session.add_all([
+        # 台幣 31,000 ÷ 31.0 = 1,000 美元
+        payout(1, date(2026, 12, 14), subtotal=31_000, fx="31.0", mt=120,
+               bonus=40_000, perf3=10_000, third=12_000, cost=7_000),
+        payout(2, date(2026, 12, 16), subtotal=62_000, fx="31.0", mt=80),
+    ])
+    session.commit()
+    return session
+
+
+def test_台幣小計換回美元(filled):
+    total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
+    # 31,000 + 62,000 台幣 ÷ 31 = 3,000 美元，不是 93,000
+    assert total.outflow == 3_000 * USD
+    assert total.inflow == 200_000 * USD
+    assert total.contracts == 3
+
+
+def test_MT扣帳不換匯(filled):
+    """mt_debit 本來就是美元，再除一次匯率會少 31 倍。"""
+    total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
+    assert total.mt_debit == 200 * USD
+
+
+def test_出金組成四個分量都換成美元(filled):
+    total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
+    # 40,000 / 10,000 / 12,000 / 7,000 台幣 ÷ 31
+    assert total.parts == [
+        pytest.approx(40_000 / 31 * USD, rel=1e-6),
+        pytest.approx(10_000 / 31 * USD, rel=1e-6),
+        pytest.approx(12_000 / 31 * USD, rel=1e-6),
+        pytest.approx(7_000 / 31 * USD, rel=1e-6),
+    ]
+
+
+def test_匯率解不出來的列不算成零(filled):
+    """人工標記的匯率（HKD7.83651）換不回來，要算成「沒算進來」而不是 0 元出金。"""
+    filled.add(payout(1, date(2026, 12, 17), subtotal=50_000, fx="HKD7.83651"))
+    filled.commit()
+    total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
+    assert total.unconvertible == 1
+    assert total.outflow == 3_000 * USD      # 那一列沒有被當成 0 加進來
+
+
+def test_餘額只畫到週表涵蓋得到的那一天(filled):
+    """12/18 之後還沒產週表 —— 出金是未知，餘額線不該繼續往後畫。"""
+    rows = stats.series(filled, date(2026, 12, 1), date(2026, 12, 31), stats.DAY)
+    balance, opening = stats.balance_series(filled, date(2026, 12, 1), date(2026, 12, 31), rows)
+    assert stats.covered_through(filled) == date(2026, 12, 18)
+    assert balance[-1][0].end == date(2026, 12, 18)
+    assert opening == 0                      # 12/01 之前沒有任何資料
+    # 12/18 的餘額 = 入金 200,000 減已結算的出金 3,000
+    assert balance[-1][1] == 197_000 * USD
+
+
+def test_期初是區間之前累積下來的(filled):
+    """區間從 12/10 開始時，12/02 與 12/09 那兩張合約的錢要算在期初，不是憑空消失。"""
+    assert stats.opening_balance(filled, date(2026, 12, 10)) == 160_000 * USD
+
+
+def test_各桶加總等於總計(filled):
+    """同一頁上的圖與上方四格不能各說各話。"""
+    start, end = date(2026, 12, 1), date(2026, 12, 31)
+    total = stats.summary(filled, start, end)
+    rows = stats.series(filled, start, end, stats.DAY)
+    assert sum(f.inflow for _, f in rows) == total.inflow
+    assert sum(f.outflow for _, f in rows) == total.outflow
+    assert sum(f.mt_debit for _, f in rows) == total.mt_debit
+
+
+def test_排行把未關聯單獨列出來(filled):
+    rows = stats.ranking(filled, date(2026, 12, 1), date(2026, 12, 31))
+    assert [r.name for r in rows] == ["陳○明", "林○華", "未關聯"]
+    assert rows[0].inflow == 100_000 * USD
+    assert rows[0].outflow == 1_000 * USD     # 31,000 台幣 ÷ 31
+    assert rows[-1].inflow == 40_000 * USD
+
+
+def test_排行前十之外併成其他(session):
+    session.add_all([Client(code=f"BKS-{i:06d}", name=f"客戶{i}") for i in range(12)])
+    session.add_all([
+        Contract(id=i + 1, buy_account=f"6{i:04d}", trade_date=date(2026, 12, 3),
+                 amount_usd=(12 - i) * USD, client_code=f"BKS-{i:06d}")
+        for i in range(12)
+    ])
+    session.commit()
+    rows = stats.ranking(session, date(2026, 12, 1), date(2026, 12, 31))
+    assert len(rows) == 11
+    assert rows[-1].name == "其他 2 位"
+    assert rows[-1].inflow == (2 + 1) * USD   # 最小的兩位
+
+
+@pytest.mark.parametrize("days, grain", [(31, stats.DAY), (120, stats.WEEK), (500, stats.MONTH)])
+def test_期間拉長自動換粒度(days, grain):
+    start = date(2026, 1, 1)
+    assert stats.grain_for(start, start + timedelta(days=days - 1)) == grain
+
+
+def test_分桶接得起來沒有縫():
+    slots = stats.buckets(date(2026, 1, 1), date(2026, 3, 15), stats.MONTH)
+    assert [(b.start, b.end) for b in slots] == [
+        (date(2026, 1, 1), date(2026, 1, 31)),
+        (date(2026, 2, 1), date(2026, 2, 28)),
+        (date(2026, 3, 1), date(2026, 3, 15)),
+    ]
+
+
+# ── 頁面 ────────────────────────────────────────────────────────────
+def login(client, username="robert", password="correct-horse-battery"):
+    return client.post("/login", data={"username": username, "password": password},
+                       follow_redirects=False)
+
+
+def test_沒登入看不到統計頁(client):
+    res = client.get("/stats", follow_redirects=False)
+    assert res.status_code in (302, 303)
+
+
+def test_統計頁五張卡都畫出來(client, user, filled):
+    login(client)
+    res = client.get("/stats")
+    assert res.status_code == 200
+    body = res.text
+    for title in ("期間總計", "期間流量與剩餘金額", "出金組成", "月度入出金對比", "客戶排行"):
+        assert title in body
+    # 四張圖 + 每張卡一組日期欄位
+    assert body.count("<svg") == 4
+    assert body.count('class="rangepick"') == 5
+
+
+def test_每張卡各帶各的期間(client, user, filled):
+    """flows 看 12 月、ranking 看 11 月 —— 兩張卡的日期欄位要各停各的。"""
+    login(client)
+    res = client.get("/stats?flows.from=2026-12-01&flows.to=2026-12-31"
+                     "&ranking.from=2026-11-01&ranking.to=2026-11-30")
+    body = res.text
+    assert 'value="2026-12-31"' in body and 'value="2026-11-30"' in body
+    # 11 月沒有任何進出，排行那張要說出來而不是畫一張空圖
+    assert "這段期間沒有任何進出。" in body
+
+
+def test_只重畫一張卡(client, user, filled):
+    login(client)
+    res = client.get("/stats/panel/ranking?from=2026-12-01&to=2026-12-31")
+    assert res.status_code == 200
+    assert "陳○明" in res.text
+    # partial 不帶整頁的外框
+    assert "<nav" not in res.text and "期間流量與剩餘金額" not in res.text
+
+
+def test_起訖日反了會講出來(client, user, filled):
+    login(client)
+    res = client.get("/stats/panel/flows?from=2026-12-31&to=2026-12-01")
+    assert "起訖日反了" in res.text
+    assert "<svg" not in res.text
+
+
+def test_未涵蓋的那一段標成未知(client, user, filled):
+    """12/18 之後還沒產週表 —— 畫面要講出來，不能讓人以為那幾天沒發錢。"""
+    login(client)
+    res = client.get("/stats/panel/flows?from=2026-12-01&to=2026-12-31")
+    assert "尚未產生週表" in res.text
+    assert "12/19 起尚未產生週表" in res.text
+
+
+def test_匯率換不回來的列在畫面上講出來(client, user, filled):
+    filled.add(payout(1, date(2026, 12, 17), subtotal=50_000, fx="HKD7.83651"))
+    filled.commit()
+    login(client)
+    res = client.get("/stats/panel/kpi?from=2026-12-01&to=2026-12-31")
+    assert "1 列的匯率換不回美元" in res.text
+
+
+def test_沒有資料也畫得出來(client, user):
+    """空資料庫不該 500 —— 新環境第一次打開就是這個樣子。"""
+    login(client)
+    res = client.get("/stats")
+    assert res.status_code == 200
+    assert "這段期間沒有任何進出。" in res.text

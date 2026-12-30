@@ -45,6 +45,7 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             "export.void",
             "user.manage",
             "contract.edit",
+            "column.manage",
         }
     ),
     OPERATOR: _VIEW
@@ -59,6 +60,12 @@ ROLE_PERMS: dict[str, frozenset[str]] = {
             # 但它會直接決定週報表發多少錢，所以每一次新增與修改都寫稽核，
             # 而且下一次重匯時這張合約會以 CONFLICT 出現在審核主管面前
             "contract.edit",
+            # 總表／週表要印哪幾欄。這是會計自己的工作檯面 —— 哪幾欄要看
+            # 她比誰都清楚，每次都來找系統管理改只會變成沒人改。
+            #
+            # 不給審核主管與唯讀：這份設定是全站共用的，一個人關掉一欄，
+            # 所有人的畫面與總表匯出檔都會少一欄
+            "column.manage",
         }
     ),
     # 審核主管不上傳、不改設定 —— 他只負責按下那幾個不可逆的確認

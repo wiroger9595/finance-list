@@ -14,7 +14,7 @@ import csv
 import io
 import string
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -102,12 +102,41 @@ def _dedupe_headers(headers: list[str]) -> list[str]:
     return out
 
 
-def _normalize_headers(raw_headers: list[object]) -> list[str]:
+def _last_filled_column(rows: Sequence[Sequence[object]]) -> int:
+    """資料列最右邊那個有值的欄位，1-based。全空回 0。"""
+    width = 0
+    for cells in rows:
+        for idx in range(len(cells) - 1, width - 1, -1):
+            if _cell_to_text(cells[idx]) is not None:
+                width = idx + 1
+                break
+    return width
+
+
+def _normalize_headers(raw_headers: list[object], data_width: int = 0) -> list[str]:
+    """標題列轉成欄名。沒寫欄名但下面有資料的尾欄要留著。
+
+    留尾欄是為了總表的合約帳號（Z 欄）與備註：第 3 列的欄名只寫到 Y，後面
+    幾欄照樣逐列有值。砍掉的話它們在對照頁上連選都選不到，整欄無聲消失。
+
+    兩道限制，免得每個檔案尾端的空欄都冒出來變成選不到的欄位：
+
+    1. **不超過標題列自己的格數**。CSV 的標題列就是那幾格，資料列比它長是
+       截斷，`cells_dropped` 要照報；xlsx 的每一列都被補齊到工作表寬度，所以
+       補得出來的只有 Excel 認定有內容的範圍。
+    2. **標題列要從第一欄起連續有名字**。開頭就缺欄名的那不是標題列，是
+       header_row 設錯了（對總表用 header_row=1 就是這樣）—— 那種情況要讓
+       後面的欄位繼續被算進 cells_dropped 大聲報出來，不是默默補上代號。
+    """
     headers = [(_cell_to_text(h) or "").strip() for h in raw_headers]
-    while headers and not headers[-1]:
-        headers.pop()
-    if not headers:
+    named = [idx for idx, name in enumerate(headers) if name]
+    if not named:
         raise ParserError("找不到標題列（第一列是空的）")
+
+    keep = named[-1] + 1
+    if named == list(range(keep)):
+        keep = max(keep, min(data_width, len(headers)))
+    headers = headers[:keep]
 
     for idx, name in enumerate(headers):
         if not name:
@@ -151,8 +180,11 @@ def parse_csv(data: bytes, header_row: int = 1) -> ParseResult:
     if len(reader) < header_row:
         raise ParserError(f"檔案不足 {header_row} 列，讀不到標題列")
 
-    headers = _normalize_headers(list(reader[header_row - 1]))
-    body = ((header_row + 1 + i, list(r)) for i, r in enumerate(reader[header_row:]))
+    body_rows = reader[header_row:]
+    headers = _normalize_headers(
+        list(reader[header_row - 1]), _last_filled_column(body_rows)
+    )
+    body = ((header_row + 1 + i, list(r)) for i, r in enumerate(body_rows))
     rows, blank, dropped = _rows_from_matrix(headers, body)
     return ParseResult(headers, rows, blank, dropped)
 
@@ -224,8 +256,11 @@ def parse_xlsx(
         if len(all_rows) < header_row:
             raise ParserError(f"工作表不足 {header_row} 列，讀不到標題列")
 
-        headers = _normalize_headers(list(all_rows[header_row - 1]))
-        body = ((header_row + 1 + i, list(r)) for i, r in enumerate(all_rows[header_row:]))
+        body_rows = all_rows[header_row:]
+        headers = _normalize_headers(
+            list(all_rows[header_row - 1]), _last_filled_column(body_rows)
+        )
+        body = ((header_row + 1 + i, list(r)) for i, r in enumerate(body_rows))
         rows, blank, dropped = _rows_from_matrix(headers, body)
         return ParseResult(headers, rows, blank, dropped, resolved)
     finally:

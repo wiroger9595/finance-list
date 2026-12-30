@@ -432,7 +432,7 @@ class Contract(Base):
     override_rate_coefficient: Mapped[str | None] = mapped_column(String(32))
     override_reason: Mapped[str | None] = mapped_column(Text)
 
-    # 總表 Z 欄單號（WV 1392 / WI 1043）與備註。備註在來源檔散在 AA/AB/AC
+    # 總表 Z 欄合約帳號（WV 1392 / WI 1043）與備註。備註在來源檔散在 AA/AB/AC
     # 三欄且互不重疊，請 Eda 併成一欄 —— 一個內部欄位只能對到一個來源欄。
     doc_no: Mapped[str | None] = mapped_column(String(32))
     remark: Mapped[str | None] = mapped_column(Text)
@@ -846,3 +846,22 @@ class Mt5Operation(Base):
         回這一筆 —— 註記欄長度有限（暫定 32），放不下完整的 idem_key。
         """
         return f"FL-{self.dispatch_id}-{self.id}"
+
+
+class TableColumnSetting(Base):
+    """總表／週表各區要藏哪幾欄。全站共用一份，不是個人偏好。
+
+    只有系統管理與財務操作改得動（權限 column.manage）—— 它同時決定所有人的
+    畫面與總表匯出帶哪幾欄，不是「我自己的檢視」。每次存檔寫一筆稽核。
+
+    存「藏起來的」而不是「要顯示的」：日後加新欄位時預設是出現，不是靜悄悄
+    消失。欄位的定義與預設值在 app/table_columns.py。
+    """
+
+    __tablename__ = "table_column_setting"
+
+    # 一張表一列。值是 table_columns 裡那三個常數之一
+    table_key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    hidden: Mapped[list[str]] = mapped_column(JSON, default=list)
+    updated_by: Mapped[str] = mapped_column(String(64))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

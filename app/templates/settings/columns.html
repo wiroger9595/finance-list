@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}欄位顯示 · Finance List{% endblock %}
+{% block content %}
+<h1>欄位顯示</h1>
+<p class="hint warn">
+  這是<strong>全站共用</strong>的設定，不是你自己的檢視 —— 存檔之後所有人的總表、週表
+  都跟著變，<strong>總表匯出檔也會跟著少欄</strong>。每次存檔都會留下稽核紀錄。
+</p>
+<p class="hint">
+  週表匯出不受影響：那是 CRM 批次出入金格式，欄位與順序由 CRM 的範本決定（不增不減）。
+</p>
+
+{% for t in tables %}
+{# 一張表一張 form：存檔時只送這一張的勾選，不會順手把另外兩張一起覆蓋掉 #}
+<form method="post" action="/settings/columns" class="columns">
+  <input type="hidden" name="table" value="{{ t.key }}">
+  <h2>{{ t.name }}</h2>
+  <div class="checks">
+    {% for c in t.columns %}
+    <label class="check">
+      <input type="checkbox" name="show" value="{{ c.key }}" {% if c.shown %}checked{% endif %}>
+      <span>{{ c.label }}</span>
+      {# 畫面上一格、匯出檔裡好幾欄的那些要寫出來：關掉「匯率」連係數一起不見，
+         不講的話會以為只少了看得到的那一格 #}
+      {% if c.exports | length > 1 %}
+      <span class="hint">匯出：{{ c.exports | join('、') }}</span>
+      {% elif not c.exports %}
+      <span class="hint">畫面限定</span>
+      {% endif %}
+    </label>
+    {% endfor %}
+  </div>
+  <div class="actions">
+    <button class="primary" type="submit">儲存{{ t.name }}</button>
+  </div>
+</form>
+{% endfor %}
+{% endblock %}

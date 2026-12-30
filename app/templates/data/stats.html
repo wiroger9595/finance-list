@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}統計 · Finance List{% endblock %}
+
+{# 期間是每張卡自己的（見 app/routes/stats.py）。macro 定義在這一頁裡而不是
+   另開一個檔：它要讀 quick 與 data_first/data_last，從別的檔匯進來的 macro
+   看不到頁面的 context（_filters.html 開頭那段講的是同一件事）。 #}
+{% macro rangepick(panel) %}
+<div class="rangepick" data-range="{{ panel.name }}">
+  <label for="{{ panel.name }}-from">期間</label>
+  <span class="range">
+    <input type="date" id="{{ panel.name }}-from" class="from" value="{{ panel.start }}"
+           {% if data_first %}min="{{ data_first }}"{% endif %}
+           {% if data_last %}max="{{ data_last }}"{% endif %}>
+    <span class="dash">～</span>
+    <input type="date" class="to" value="{{ panel.end }}"
+           {% if data_first %}min="{{ data_first }}"{% endif %}
+           {% if data_last %}max="{{ data_last }}"{% endif %}>
+  </span>
+  {# 快捷鈕的日期由後端算好（基準是資料的最後一天，不是今天）—— 前端自己算
+     的話，總表落後一個月時按「本月」會開出一張空圖 #}
+  <div class="quick">
+    {% for label, start, end in quick %}
+    <button type="button" data-from="{{ start }}" data-to="{{ end }}"
+            {% if panel.start == start and panel.end == end %}class="on"{% endif %}>{{ label }}</button>
+    {% endfor %}
+  </div>
+  <span class="warn">{{ panel.warn }}</span>
+</div>
+{% endmacro %}
+
+{% macro legend(items) %}
+<div class="legend">
+  {% for cls, label in items %}<span class="lg"><i class="{{ cls }}"></i>{{ label }}</span>{% endfor %}
+</div>
+{% endmacro %}
+
+{% macro panel_card(panel, title, sub, items) %}
+<div class="card" data-panel="{{ panel.name }}">
+  <div class="stats-head">
+    <div>
+      <h2>{{ title }}</h2>
+      <p class="sub">{{ sub }}</p>
+    </div>
+    {{ rangepick(panel) }}
+  </div>
+  {{ legend(items) }}
+  <div class="chart" data-chart>{% include "data/_stats_panel.html" %}</div>
+</div>
+{% endmacro %}
+
+{% block content %}
+<h1>統計 <small>入金、出金與剩餘金額</small></h1>
+<p class="hint">
+  入金按合約進場日（總表的進場金額），出金按週表發放日的小計。
+  <strong>金額一律美元</strong> —— 快照上那幾欄是台幣，這裡用每一列自己的匯率換回來，
+  跟 CRM 匯出走同一份換算。週表還沒產到的日子是<strong>未知</strong>，不是 0。
+  每一張卡的期間各自獨立，可以停在不同期間互相對照。
+</p>
+
+<div data-panel="kpi">
+  <div class="tilehead"><h2>期間總計</h2>{{ rangepick(panels.kpi) }}</div>
+  <div class="chart" data-chart>{% with panel = panels.kpi %}{% include "data/_stats_panel.html" %}{% endwith %}</div>
+</div>
+
+{% with panel = panels.flows %}
+{{ panel_card(panel, "期間流量與剩餘金額",
+   "上下兩格共用同一條時間軸；剩餘金額量級不同，用自己的一格，不疊成第二條 Y 軸。期間拉長會自動改用每週／每月一根。",
+   [("c1", "入金"), ("c2", "出金"), ("cline", "MT扣帳"), ("cbal", "剩餘金額"), ("chatch", "尚未產生週表")]) }}
+{% endwith %}
+
+{% with panel = panels.breakdown %}
+{{ panel_card(panel, "出金組成",
+   "小計是減出來的 —— 紅利扣 3%/3、業績3% 扣進場耗損。零線上方是發放項、下方是扣項，黑線是實際出金。",
+   [("c1", "紅利"), ("c2", "業績3%"), ("c3", "3%/3（扣）"), ("c4", "進場耗損（扣）"), ("cnet", "實際出金")]) }}
+{% endwith %}
+
+<div class="two">
+  {% with panel = panels.monthly %}
+  {{ panel_card(panel, "月度入出金對比",
+     "期間內的每個月。預設整年 —— 它要看的是月跟月之間的差，不是某一天。",
+     [("c1", "入金"), ("c2", "出金")]) }}
+  {% endwith %}
+  {% with panel = panels.ranking %}
+  {{ panel_card(panel, "客戶排行",
+     "按期間入金排序。前 10 位之外併成「其他」，未關聯的錢自己一列。",
+     [("c1", "入金"), ("c2", "出金")]) }}
+  {% endwith %}
+</div>
+
+<div id="tip"></div>
+<script src="/static/stats.js?v={{ static_version }}" defer></script>
+{% endblock %}

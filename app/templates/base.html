@@ -14,10 +14,14 @@
   <a href="/contracts" class="{% if request.url.path.startswith('/contracts') %}on{% endif %}">總表</a>
   <a href="/clients" class="{% if request.url.path.startswith('/clients') %}on{% endif %}">客戶</a>
   <a href="/periods" class="{% if request.url.path.startswith('/periods') %}on{% endif %}">週表</a>
+  <a href="/stats" class="{% if request.url.path.startswith('/stats') %}on{% endif %}">統計</a>
   <a href="/imports" class="{% if request.url.path.startswith('/imports') %}on{% endif %}">匯入紀錄</a>
   <a href="/exports" class="{% if request.url.path.startswith('/exports') %}on{% endif %}">匯出紀錄</a>
   {% if user.can('mapping.view') %}
   <a href="/mappings" class="{% if request.url.path.startswith('/mappings') %}on{% endif %}">對照設定</a>
+  {% endif %}
+  {% if user.can('column.manage') %}
+  <a href="/settings/columns" class="{% if request.url.path.startswith('/settings') %}on{% endif %}">欄位顯示</a>
   {% endif %}
   {% if user.can('user.manage') %}
   <a href="/users" class="{% if request.url.path.startswith('/users') %}on{% endif %}">帳號管理</a>

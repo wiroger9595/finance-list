@@ -43,7 +43,7 @@ FIELDS: dict[str, tuple[str, str]] = {
     "rate_coefficient": ("係數", "decimal"),
     "bonus_days": ("天數", "int"),
     "receipt_note": ("領取方式", "text"),
-    "doc_no": ("單號", "text"),
+    "doc_no": ("合約帳號", "text"),
     "remark": ("備註", "text"),
 }
 

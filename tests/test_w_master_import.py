@@ -51,6 +51,8 @@ W_MASTER_MAPPING = [
     ("複利天數", "compound_days", "int"),
     ("複利手數小計", "compound_lots_subtotal", "decimal"),
     ("附註", "receipt_note", "text"),
+    # Z 欄的合約帳號（WV 1392／WI 1043）在第 3 列沒有欄名，parser 給它位置代號
+    ("(未命名欄位 26)", "doc_no", "text"),
 ]
 
 
@@ -165,14 +167,20 @@ def test_only_row_86_has_a_non_numeric_rate(session, imported):
     assert odd[0].override_fx_rate is None       # 匯入絕不自己填覆寫值
 
 
-def test_doc_numbers_and_remarks_are_not_collected_yet(session, imported):
-    """單號與備註在來源檔的第 3 列沒有欄名，_normalize_headers 會砍掉尾端空欄名。
+def test_contract_numbers_are_collected_but_remarks_are_not(session, imported):
+    """合約帳號收得到，備註還收不到。
 
-    Eda 補上欄名之前收不到 —— 這條釘的是「現在收不到」，等她補好要改成
-    342 / 108。
+    兩者在來源檔第 3 列都沒有欄名，但 parser 現在會把「尾端沒欄名卻有資料」的
+    欄位留下來並給位置代號，所以對照設定指得到合約帳號那一欄。
+
+    備註不行是另一個原因：它散在 AA／AB／AC 三欄且互不重疊，而一個內部欄位
+    只能對到一個來源欄 —— 等 Eda 併成一欄。
     """
     assert session.scalar(
         select(func.count()).select_from(Contract).where(Contract.doc_no.is_not(None))
+    ) == 329      # 檔案有 342 個，350 張合約收斂掉其中 13 個（見 COLLAPSED）
+    assert session.scalar(
+        select(func.count()).select_from(Contract).where(Contract.remark.is_not(None))
     ) == 0
 
 

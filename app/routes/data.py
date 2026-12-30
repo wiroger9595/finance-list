@@ -20,7 +20,7 @@ from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import joinedload
 
-from app import crm, exports, weekly, weekly_reports
+from app import crm, exports, table_columns, weekly, weekly_reports
 from app import periods as period_rules
 from app.audit import record_action
 from app.auth import DbSession, require_perm
@@ -39,24 +39,10 @@ DEFAULT_PAGE_SIZE = PAGE_SIZES[0]
 # 匯出不受畫面分頁限制 —— 匯出的目的就是把全部帶走
 EXPORT_LIMIT = 50_000
 
-# 匯出帶齊總表的每一欄。畫面上只放得下 9 欄，放不下的要在這裡找得到 ——
-# 順序照來源檔的 A～Z，對照原檔時一眼就看得出哪一欄對哪一欄。
-CONTRACT_COLUMNS = [
-    ("trade_date", "進場日期"), ("buy_account", "買入帳號"), ("sell_account", "賣出帳號"),
-    ("client_name", "姓名"), ("amount_usd", "金額(US$)"),
-    ("bonus_day_of_month", "紅利日號數"), ("bonus_status", "狀態"),
-    ("fx_rate", "匯率"), ("rate_coefficient", "係數"), ("bonus_days", "天數"),
-    ("bonus", "紅利"), ("bonus_3pct", "0.03"), ("bonus_3pct_third", "3%/3"),
-    ("entry_cost", "進場耗損"), ("subtotal", "小計"), ("amount_twd", "台幣金額"),
-    ("receipt_note", "附註"), ("doc_no", "單號"), ("remark", "備註"),
-    ("override_fx_rate", "人工指定匯率"), ("override_rate_coefficient", "人工指定係數"),
-    ("override_reason", "人工指定原因"),
-    # 工作表名稱只說「這一組出過沒」，這兩欄說「出在哪一份」—— 拿著手上那個
-    # 檔回頭查是哪一批時靠它。出過好幾次的寫最近一次（見 exported_lookup）。
-    ("export_code", "匯出編號"), ("export_file_name", "匯出檔名"),
-]
-CONTRACT_MONEY = {"amount_usd", "bonus", "bonus_3pct", "bonus_3pct_third",
-                  "entry_cost", "subtotal", "amount_twd"}
+# 總表的欄位（畫面與匯出各印哪幾欄）定義在 app/table_columns.py，不在這裡 ——
+# 原本畫面一份、匯出一份，兩份各改各的，遲早會出現「畫面看得到、匯出沒有」。
+# 哪幾欄要印是全站共用的設定，由 /settings/columns 決定。
+
 
 # 匯出狀態。兩頁都有，但各自解析到自己那張表的 export_file_name ——
 # 週表的 models 是 (WeeklyPayout, Contract)，先找到的是 WeeklyPayout 的那一欄。
@@ -158,11 +144,11 @@ def _chosen_amount_field(raw) -> str:
 def _filter_values(raw) -> dict[str, str]:
     """留痕用的篩選條件。
 
-    format 與 amount_field 在 detail 裡單獨記了，其餘都是畫面自己的事：show
-    只決定畫面上顯示哪一區（匯出兩區都出），page / per_page 是看到第幾頁 ——
-    匯出不分頁，記下來只會讓人以為那一批只匯了一頁。
+    format 與 amount_field 在 detail 裡單獨記了，page / per_page 是看到第幾頁
+    —— 匯出不分頁，記下來只會讓人以為那一批只匯了一頁。
     """
-    skip = ("format", "partial", "amount_field", "show", "page", "per_page")
+    # show 要留：它決定檔裡出哪一區，是這批錢的範圍，不只是畫面的事
+    skip = ("format", "partial", "amount_field", "page", "per_page")
     return {key: value for key, value in raw.items() if key not in skip}
 
 
@@ -192,10 +178,26 @@ def _bonus_day_options(session) -> dict[str, list]:
     # 一筆都篩不到。選項直接跟客戶主檔拿，同名的人它會補上編號。
     from app.clients import options as client_options
 
+    # 「帳號或姓名」那一格可以挑的現有值。打字猜不到的值篩不出東西，而畫面
+    # 只會變成空的一片 —— 挑得到的每一個一定篩得出列。
+    #
+    # 值取自 contract 而不是 client：這個條件比對的是 contract.buy_account 與
+    # contract.client_name（檔案原文），拿客戶主檔的姓名來挑，遇到改過名的
+    # 客戶會挑到一個篩不到任何列的字。
+    accounts = session.scalars(
+        select(Contract.buy_account).distinct().order_by(Contract.buy_account)
+    ).all()
+    names = session.scalars(
+        select(Contract.client_name).distinct()
+        .where(Contract.client_name.is_not(None))
+        .order_by(Contract.client_name)
+    ).all()
+
     return {
         "bonus_day_of_month": [(d, d) for d in days],
         "bonus_status": [(s, s) for s in statuses],
         "client_code": client_options(session),
+        "q": [(v, v) for v in [*names, *accounts]],
     }
 
 
@@ -427,6 +429,10 @@ def _contracts_query(raw):
 @router.get("/contracts")
 async def list_contracts(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("data.view"))]):
     stmt, errors = _contracts_query(request.query_params)
+    # 哪幾欄要印是全站共用的設定（/settings/columns）。表頭、格子與合計列都
+    # 跑這一份，關掉一欄三個地方一起少，不會錯位
+    contract_hidden = table_columns.hidden_for(session, table_columns.CONTRACT)
+    contract_columns = table_columns.screen_columns(table_columns.CONTRACT, contract_hidden)
     # 先數再撈：頁碼要夾回範圍內，得先知道總共幾頁
     paging = _paging(request, _total_rows(session, stmt))
     rows = session.scalars(
@@ -436,6 +442,11 @@ async def list_contracts(request: Request, session: DbSession, user: Annotated[U
         "rows": rows, "fields": CONTRACT_FILTERS, "errors": errors,
         "values": dict(request.query_params),
         "options": _bonus_day_options(session),
+        "columns": contract_columns,
+        "totals": _totals(
+            session, stmt,
+            table_columns.total_fields(table_columns.CONTRACT, contract_hidden),
+        ),
         **paging,
         "export_path": "/contracts/export", "user": user,
         "exported_map": exports.exported_lookup(
@@ -506,7 +517,7 @@ def _contract_rows(rows, *, exported: dict[int, tuple[str, str]]) -> list[dict]:
     """
     return [
         {
-            # 不在 CONTRACT_COLUMNS 裡，所以不會印成格子；exporting 拿它分工作表
+            # 不是一個欄位定義，所以不會印成格子；exporting 拿它分工作表
             "exported": c.id in exported,
             "export_code": exported.get(c.id, (None, None))[0],
             "export_file_name": exported.get(c.id, (None, None))[1],
@@ -526,6 +537,29 @@ def _contract_rows(rows, *, exported: dict[int, tuple[str, str]]) -> list[dict]:
         }
         for c in rows
     ]
+
+
+def _totals(session, stmt, fields: list[str]) -> dict[str, int | None]:
+    """整個篩選結果的各欄合計，用一次聚合查出來。
+
+    **不是這一頁的合計**：把畫面上這一頁加一加當成總數，對帳的人會拿它去比
+    Eda 的合計，然後以為系統少算了錢 —— 少掉的其實在第二頁。
+
+    一欄都沒有值時 SUM 回 None，照樣往外傳：畫面印「—」而不是 0，0 看起來
+    像真的算出來是零。
+    """
+    if not fields:
+        return {}
+    sub = stmt.order_by(None).subquery()
+    row = session.execute(select(*[func.sum(sub.c[f]) for f in fields])).one()
+    return dict(zip(fields, row))
+
+
+def _contract_export_columns(session) -> list[tuple[str, str]]:
+    """這次要出哪幾欄。與畫面同一份設定 —— 畫面藏起來的欄位不會留在檔案裡。"""
+    return table_columns.export_columns(
+        table_columns.CONTRACT, table_columns.hidden_for(session, table_columns.CONTRACT)
+    )
 
 
 def _prepare_contracts(request: Request, session, *, format: str):
@@ -556,6 +590,8 @@ async def preview_contracts_export(
         session, source_kind=exports.CONTRACT, source_ids=[c.id for c in rows]
     )
     already = [(c, seen[c.id]) for c in rows if c.id in seen]
+    export_cols = _contract_export_columns(session)
+    money_fields = table_columns.export_money_fields(table_columns.CONTRACT)
     return render(
         request,
         "data/export_preview.html",
@@ -572,11 +608,13 @@ async def preview_contracts_export(
                 ("筆數", len(rows)),
                 ("格式", format),
             ],
-            "columns": [label for _, label in CONTRACT_COLUMNS],
+            # 這次的檔會有哪幾欄 —— 欄位開關關掉一欄，檔案裡就少一欄，而
+            # 少一欄在 CSV 上看不出來，按下確認之前看得出來
+            "columns": [label for _, label in export_cols],
             # 金額要格式化才看得懂：DB 存的是 micros，直接印會是 100000000000。
             # 確認頁的用途就是讓人核對金額，這一欄印錯等於整個關卡失效
             "preview_rows": [
-                [_display_cell(row.get(key), key, CONTRACT_MONEY) for key, _ in CONTRACT_COLUMNS]
+                [_display_cell(row.get(key), key, money_fields) for key, _ in export_cols]
                 for row in _contract_rows(rows[:20], exported=seen)
             ],
             "row_count": len(rows),
@@ -618,10 +656,12 @@ async def export_contracts(
         session, source_kind=exports.CONTRACT, source_ids=[c.id for c in rows]
     )
     payload = _contract_rows(rows, exported=seen)
+    export_cols = _contract_export_columns(session)
+    money_fields = table_columns.export_money_fields(table_columns.CONTRACT)
     body = (
-        to_xlsx(payload, CONTRACT_COLUMNS, CONTRACT_MONEY)
+        to_xlsx(payload, export_cols, money_fields)
         if format == "xlsx"
-        else to_csv(payload, CONTRACT_COLUMNS, CONTRACT_MONEY)
+        else to_csv(payload, export_cols, money_fields)
     )
     try:
         record = exports.record_export(
@@ -657,6 +697,7 @@ async def export_contracts(
 # **只管畫面，不進匯出**：匯出的是要上傳 CRM 的一批錢，看畫面時順手選了
 # 「只看紅利」就少匯掉業績那一半的話，沒有人會在 CSV 上發現。（使用者決定，2026-12-30）
 SECTION_VIEWS = (("", "全部"), (weekly.BONUS, "紅利"), (weekly.PERF3, "業績 3%"))
+SECTION_NAMES = dict(SECTION_VIEWS)
 
 
 def _chosen_section(raw) -> str:
@@ -750,6 +791,74 @@ def _sections(rows, shown: str, summary: _Summary) -> dict:
     }
 
 
+def _weekly_columns(session) -> dict:
+    """兩區各自要印哪幾欄，以及各自的合計要加哪幾欄。
+
+    一次問兩張表，分開問會是兩趟。
+    """
+    hidden = table_columns.hidden_map(
+        session, (table_columns.WEEKLY_BONUS, table_columns.WEEKLY_PERF3)
+    )
+    return {
+        "bonus_columns": table_columns.screen_columns(
+            table_columns.WEEKLY_BONUS, hidden[table_columns.WEEKLY_BONUS]
+        ),
+        "perf3_columns": table_columns.screen_columns(
+            table_columns.WEEKLY_PERF3, hidden[table_columns.WEEKLY_PERF3]
+        ),
+        "bonus_total_fields": table_columns.total_fields(
+            table_columns.WEEKLY_BONUS, hidden[table_columns.WEEKLY_BONUS]
+        ),
+        "perf3_total_fields": table_columns.total_fields(
+            table_columns.WEEKLY_PERF3, hidden[table_columns.WEEKLY_PERF3]
+        ),
+    }
+
+
+def _section_totals(session, stmt, columns: dict, estimated_rows) -> dict:
+    """紅利區與業績區各自的合計，兩區一次問完。
+
+    estimated_rows 不是 None 代表這一段還沒有快照，畫面上是試算的結果 ——
+    那些列沒進資料庫，只能在記憶體裡加。
+    """
+    fields = sorted(set(columns["bonus_total_fields"]) | set(columns["perf3_total_fields"]))
+    totals = (_rows_totals(estimated_rows, fields) if estimated_rows is not None
+              else _weekly_totals(session, stmt, fields))
+    return {
+        "bonus_totals": totals.get(weekly.BONUS, {}),
+        "perf3_totals": totals.get(weekly.PERF3, {}),
+    }
+
+
+def _weekly_totals(session, stmt, fields: list[str]) -> dict[str, dict]:
+    """兩區各欄的合計，用一次聚合查出來 —— 跟頁碼無關，問的是整段。
+
+    與 _weekly_summary 同一個理由：畫面上這一頁加一加不是這一期要發的錢。
+    """
+    if not fields:
+        return {}
+    sub = stmt.order_by(None).subquery()
+    rows = session.execute(
+        select(sub.c.section, *[func.sum(sub.c[f]) for f in fields]).group_by(sub.c.section)
+    )
+    return {row[0]: dict(zip(fields, row[1:])) for row in rows}
+
+
+def _rows_totals(rows, fields: list[str]) -> dict[str, dict]:
+    """試算那條路的合計 —— 列本來就都在記憶體裡，直接加。
+
+    一欄都沒有值時留 None，不是 0：畫面印「—」，0 看起來像真的算出來是零。
+    """
+    out: dict[str, dict] = {}
+    for row in rows:
+        bucket = out.setdefault(row.section, {field: None for field in fields})
+        for field in fields:
+            value = getattr(row, field, None)
+            if value is not None:
+                bucket[field] = (bucket[field] or 0) + value
+    return out
+
+
 @router.get("/periods")
 async def list_periods(request: Request, session: DbSession, user: Annotated[User, Depends(require_perm("data.view"))]):
     """系統從總表算出來的發放，分紅利與業績3% 兩區印。
@@ -792,6 +901,7 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
     # 這段期間的列可能來自好幾份快照（補算舊期間時就會）。表頭要講出是哪幾份、
     # 誰產生的，否則看到的數字出處不明
     reports = weekly_reports.by_ids(session, summary.report_ids)
+    columns = _weekly_columns(session)
     return render(
         request,
         _table_template(request, "data/periods.html", "data/_weekly_table.html"),
@@ -825,6 +935,11 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
             "weekly_period_end": chosen_end,
             "weekly_reports": reports,
             **_sections(rows, shown, summary),
+            **columns,
+            # 合計與列數一樣問整段，不是這一頁。試算那條路沒有 SQL 可以聚合，
+            # 列本來就都在記憶體裡，直接加
+            **_section_totals(session, stmt, columns,
+                              all_rows if estimated else None),
         },
     )
 
@@ -928,6 +1043,16 @@ def _prepare(request: Request, session, *, format: str, amount_field: str,
             values, _ = parse_values(WEEKLY_FILTERS, request.query_params)
             rows = filter_rows(_estimate_rows(session, chosen, chosen_end),
                                WEEKLY_FILTERS, values)[:EXPORT_LIMIT]
+
+    # 「顯示」選了哪一區，就只出哪一區（使用者決定，2026-12-30 改；在那之前
+    # 不論畫面選什麼一律兩區都出）。畫面看得到的才進檔 —— 兩邊不一樣的時候，
+    # 沒有人會在 CSV 上發現。
+    #
+    # 擺在這裡而不是進 _weekly_query：定案與重算那幾條路各自重撈過 rows，
+    # 條件寫在查詢裡就得跟著複製三份，漏掉一份就是那條路照樣出兩區。
+    shown = _chosen_section(request.query_params)
+    if shown:
+        rows = [row for row in rows if row.section == shown]
 
     # 金額是空的或 0 就不是一筆出入金，不該產生一列 amount=0 再讓驗證去擋它。
     # 來源列要留著：匯出成功後要回頭在每一列蓋上「出現在哪一份檔」。
@@ -1038,6 +1163,11 @@ async def preview_export(
                           + ("，CSV 可上傳 CRM" if format == "csv"
                              else "，xlsx 是給人核對用的，不能上傳")),
                 ("金額欄", label),
+                # 「顯示」選了一區就只出那一區，而少掉的那一半在 CSV 上看不
+                # 出來 —— 按下確認之前必須看得到
+                ("區域", SECTION_NAMES[_chosen_section(request.query_params)]
+                         + ("（兩區都出）" if not _chosen_section(request.query_params)
+                            else "（只出這一區，另一區不在這份檔裡）")),
                 ("筆數", len(movements)),
                 ("淨額", f"US$ {format_usd(_net_micros(movements))}"),
                 ("格式", f"{format}（UTF-8 不帶 BOM）" if format == "csv" else format),

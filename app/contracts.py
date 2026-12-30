@@ -110,6 +110,68 @@ def contract_key(normalized: dict[str, Any]) -> tuple[str, str] | None:
     return str(account), str(trade_date)
 
 
+def account_name_conflicts(
+    rows: Iterable[tuple[int, dict[str, Any]]],
+) -> dict[int, str]:
+    """一組帳號配到兩個以上姓名的列 → {列號: 理由}。
+
+    帳號是跟著姓名開的（使用者，2026-12-30）：姓名後面那個英文尾碼就是為了
+    不重複，電腦上的帳號照這個名字設。所以一組帳號配兩個姓名一定是檔案打錯。
+
+    不擋的話那張合約的客戶是誰取決於哪一列先寫進去，而兩列都會「成功」——
+    事後沒有任何畫面看得出這件事發生過。
+
+    反過來不管：**一個姓名兩組帳號是合法的**，舊帳號平倉換新帳號就長這樣
+    （總表的客戶WY3，2025-12-10 從 50056 換成 50349）。
+
+    只看買入帳號：賣出帳號在手上那份檔一律是買入 +1，而買入帳號本身就是合約
+    身分的一半，缺值的列輪不到這裡判（classify_rows 會判成無法識別）。
+    """
+    by_account: dict[str, dict[str, list[int]]] = {}
+    for row_number, values in rows:
+        account, name = values.get("buy_account"), values.get("client_name")
+        if not account or not name:
+            continue
+        by_account.setdefault(account, {}).setdefault(name, []).append(row_number)
+
+    conflicts: dict[int, str] = {}
+    for account, names in by_account.items():
+        if len(names) < 2:
+            continue
+        listed = "、".join(sorted(names))
+        reason = (
+            f"帳號 {account} 在這個檔裡配到 {len(names)} 個姓名（{listed}）。"
+            "一組帳號只會屬於一位客戶，請確認這幾列的姓名。"
+        )
+        for row_numbers in names.values():
+            for row_number in row_numbers:
+                conflicts[row_number] = reason
+    return conflicts
+
+
+def odd_account_pairs(rows: Iterable[tuple[int, dict[str, Any]]]) -> list[int]:
+    """賣出帳號不是買入帳號 +1 的列號。
+
+    手上那份總表 371 列全部連號，但那是觀察不是規格 —— 報一聲讓人看一眼就好，
+    擋下來的話哪天真的有不連號的合約就進不來了。
+
+    帳號不是數字時不算（帳號是識別字串，前導零與字母都可能有），判斷不了的
+    事不要報成問題。
+    """
+    odd: list[int] = []
+    for row_number, values in rows:
+        buy, sell = values.get("buy_account"), values.get("sell_account")
+        if not buy or not sell:
+            continue
+        try:
+            consecutive = int(sell) == int(buy) + 1
+        except ValueError:
+            continue
+        if not consecutive:
+            odd.append(row_number)
+    return odd
+
+
 def classify_rows(
     rows: Iterable[tuple[int, dict[str, Any]]],
     *,

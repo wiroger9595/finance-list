@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import clients
 from app.audit import record_action
 from app.contracts import (
     CONTRACT_COMPARE_FIELDS,
@@ -131,7 +132,14 @@ def write_records(
         )
     }
 
-    counts = {"new": 0, "seen": 0, "conflict": 0, "overwritten": 0, "unidentifiable": 0}
+    # 姓名 → 客戶編號。來源檔只有姓名，而姓名後面那個尾碼就是為了不重複才加的
+    # （使用者，2026-12-30），所以對得到唯一一位時關上去是安全的。同名的不收。
+    codes = clients.codes_by_name(
+        session, (values.get("client_name") or "" for _, values in rows)
+    )
+
+    counts = {"new": 0, "seen": 0, "conflict": 0, "overwritten": 0,
+              "unidentifiable": 0, "linked": 0}
     new_contracts: dict[tuple[str, ...], dict[str, Any]] = {}
     for row_number, values in rows:
         decision = decisions[row_number]
@@ -154,9 +162,12 @@ def write_records(
                     )
                     counts["overwritten"] += 1
                 continue
+            linked = codes.get(values.get("client_name"))
+            counts["linked"] += 1 if linked else 0
             new_contracts[decision.key] = {
                 "buy_account": decision.key[0],
                 "trade_date": date.fromisoformat(decision.key[1]),
+                "client_code": linked,
                 "first_seen_batch_id": batch.id,
                 "last_seen_batch_id": batch.id,
                 "created_at": utcnow(),
@@ -169,6 +180,14 @@ def write_records(
         # last_seen_batch_id 都不寫。總表是累積清單，每次重匯幾乎整份都是舊
         # 列；「只進新合約，要改就明確勾」比「哪幾欄會被悄悄換掉」好解釋。
         counts[decision.status.value] += 1
+        # 補關聯。這不受「沒勾覆蓋就整列不動」那道閘門管 —— 它只從 null 變成
+        # 有值，蓋不掉任何東西，而人工指定過的（已經有值）一律不碰，與
+        # override_fx_rate 同一條線。不補的話，先匯入後補名單的那些合約永遠
+        # 是未關聯：匯入進來的合約在畫面上是唯讀的，沒有第二次機會。
+        if contract.client_code is None:
+            if linked := codes.get(values.get("client_name")):
+                contract.client_code = linked
+                counts["linked"] += 1
         if decision.key not in overwrite_keys:
             continue
         if decision.status is RowStatus.CONFLICT:

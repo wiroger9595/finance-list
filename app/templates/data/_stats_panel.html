@@ -1,0 +1,38 @@
+{# 一張卡的內容：圖（或四格）、附註、表格檢視。
+
+   日期欄位**不在**這裡 —— 改日期時只換這一塊，連欄位一起重畫的話游標會跳掉，
+   而且來不及連按第二下。 #}
+{% if panel.warn %}
+<p class="empty bad">{{ panel.warn }}</p>
+{% elif panel.name == 'kpi' %}
+<div class="tiles">
+  {% for label, value, note in panel.tiles %}
+  <div class="tile">
+    <div class="k">{{ label }}</div>
+    <div class="v">{{ value }}</div>
+    <div class="d">{{ note }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% if panel.note %}<p class="hint warn">{{ panel.note }}</p>{% endif %}
+{% else %}
+{# SVG 是 app/charts.py 產的，不是使用者輸入；裡面的客戶姓名在那裡已經跳脫過 #}
+{{ panel.svg | safe }}
+{% if panel.note %}<p class="hint">{{ panel.note }}</p>{% endif %}
+{% if panel.rows %}
+{# dataviz 要求每張圖都有一份表格：看不懂圖、要抄數字、用讀屏的人都靠它 #}
+<details class="tableview">
+  <summary>表格檢視</summary>
+  <div class="scroll">
+    <table>
+      <thead><tr>{% for h in panel.headers %}<th>{{ h }}</th>{% endfor %}</tr></thead>
+      <tbody>
+        {% for row in panel.rows %}
+        <tr>{% for cell in row %}<td{% if not loop.first %} class="num"{% endif %}>{{ cell }}</td>{% endfor %}</tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% endif %}
+{% endif %}

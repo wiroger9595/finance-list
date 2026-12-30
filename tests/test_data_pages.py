@@ -16,6 +16,16 @@ def login(client, username="robert", password="correct-horse-battery"):
                        follow_redirects=False)
 
 
+def rows_of(body: str) -> str:
+    """只有表格那一塊的 HTML。
+
+    篩選列上的「帳號或姓名」會把資料庫裡現有的帳號與姓名全部列進 datalist 讓人
+    挑，所以「整頁文字裡有沒有這個帳號」不再等於「這一列有沒有被畫出來」。
+    判斷列在不在要看表格，判斷控制項在不在才看整頁。
+    """
+    return body.split("data-table", 1)[-1]
+
+
 def download_contracts(client, **params):
     """總表匯出也是兩段式：先看確認頁，再按確認。"""
     query = urlencode(params)
@@ -133,8 +143,8 @@ def test_contracts_page_has_no_date_box_that_does_not_filter(client, user, data)
 
 def test_contracts_keyword_matches_account_or_name(client, user, data):
     login(client)
-    assert "22501" not in client.get("/contracts?q=22168").text
-    assert "22168" not in client.get("/contracts?q=憶3").text
+    assert "22501" not in rows_of(client.get("/contracts?q=22168").text)
+    assert "22168" not in rows_of(client.get("/contracts?q=憶3").text)
 
 
 def test_periods_page_lists_payouts_with_contract_details(client, user, data):
@@ -150,7 +160,8 @@ def test_periods_can_be_filtered_by_period(client, user, data):
     login(client)
     page = client.get("/periods?period=2026-12-19&period_end=2026-12-25")
     assert "2026-12-19" in page.text
-    assert "22501" not in page.text  # 它的發放日是 12-14，不在這一段
+    # 它的發放日是 12-14，不在這一段
+    assert "22501" not in rows_of(page.text)
 
 
 def test_periods_offers_every_period_as_an_option(client, user, data):
@@ -273,18 +284,18 @@ def test_filter_by_export_status(client, user, data):
     login(client)
     download(client, format="csv", amount_field="mt_debit")   # 只有一列有 MT 扣帳
 
-    not_yet = client.get(f"{PERIODS}&exported=no&amount_field=mt_debit").text
+    not_yet = rows_of(client.get(f"{PERIODS}&exported=no&amount_field=mt_debit").text)
     assert "22501" not in not_yet       # 那列的 MT 扣帳出過了，被篩掉
     assert "22168" in not_yet
 
-    already = client.get(f"{PERIODS}&exported=yes&amount_field=mt_debit").text
+    already = rows_of(client.get(f"{PERIODS}&exported=yes&amount_field=mt_debit").text)
     assert "22501" in already
     assert "22168" not in already
 
     # 換成小計：MT 扣帳出過不代表小計出過，一列都不該被篩掉
-    by_subtotal = client.get(f"{PERIODS}&exported=no&amount_field=subtotal").text
+    by_subtotal = rows_of(client.get(f"{PERIODS}&exported=no&amount_field=subtotal").text)
     assert "22501" in by_subtotal and "22168" in by_subtotal
-    none_yet = client.get(f"{PERIODS}&exported=yes&amount_field=subtotal").text
+    none_yet = rows_of(client.get(f"{PERIODS}&exported=yes&amount_field=subtotal").text)
     assert "22501" not in none_yet and "22168" not in none_yet
 
 
@@ -359,8 +370,8 @@ def test_contracts_page_shows_and_filters_export_status(client, user, data):
     page = client.get("/contracts").text
     assert "EX-" in page
     assert "尚未匯出" in page                                # 另一張還沒出過
-    assert "22168" not in client.get("/contracts?exported=yes").text
-    assert "22501" not in client.get("/contracts?exported=no").text
+    assert "22168" not in rows_of(client.get("/contracts?exported=yes").text)
+    assert "22501" not in rows_of(client.get("/contracts?exported=no").text)
 
 
 def test_two_amount_fields_do_not_block_each_other(client, user, data, session):
@@ -700,33 +711,33 @@ def test_partial_returns_only_the_table_fragment(client, user, data):
 
 def test_filter_by_date_range(client, user, data):
     login(client)
-    page = client.get("/contracts?trade_date.from=2026-12-01")
-    assert "22168" in page.text and "22501" not in page.text
+    page = rows_of(client.get("/contracts?trade_date.from=2026-12-01").text)
+    assert "22168" in page and "22501" not in page
 
 
 def test_filter_by_amount_range_in_dollars(client, user, data):
     login(client)
-    page = client.get("/contracts?amount_usd.min=50000")
-    assert "22168" in page.text and "22501" not in page.text
+    page = rows_of(client.get("/contracts?amount_usd.min=50000").text)
+    assert "22168" in page and "22501" not in page
 
 
 def test_filter_by_sell_account(client, user, data):
     login(client)
-    page = client.get("/contracts?sell_account=22502")
-    assert "22501" in page.text and "22168" not in page.text
+    page = rows_of(client.get("/contracts?sell_account=22502").text)
+    assert "22501" in page and "22168" not in page
 
 
 def test_filter_by_fx_rate_is_numeric(client, user, data):
     login(client)
     # 匯率存字串，字典序會把 "9" 排在 "32.19" 後面
-    page = client.get("/contracts?fx_rate.min=32")
-    assert "22168" in page.text and "22501" not in page.text
+    page = rows_of(client.get("/contracts?fx_rate.min=32").text)
+    assert "22168" in page and "22501" not in page
 
 
 def test_filter_by_bonus_day(client, user, data):
     login(client)
-    page = client.get("/contracts?bonus_day_of_month=14")
-    assert "22501" in page.text and "22168" not in page.text
+    page = rows_of(client.get("/contracts?bonus_day_of_month=14").text)
+    assert "22501" in page and "22168" not in page
 
 
 def test_bad_filter_value_is_shown_next_to_the_field(client, user, data):
@@ -739,8 +750,8 @@ def test_bad_filter_value_is_shown_next_to_the_field(client, user, data):
 
 def test_periods_filter_on_its_own_money_columns(client, user, data):
     login(client)
-    page = client.get(f"{PERIODS}&bonus.min=90000")
-    assert "22168" in page.text and "22501" not in page.text
+    page = rows_of(client.get(f"{PERIODS}&bonus.min=90000").text)
+    assert "22168" in page and "22501" not in page
 
 
 def test_filters_component_is_shared_by_both_pages(client, user, data):
@@ -804,8 +815,11 @@ def test_contracts_page_shows_the_subtotal(client, user, session, data):
 
 def test_contract_export_carries_every_column(client, user, session, data):
     """列表放不下的欄位要在匯出檔裡找得到 —— spec §4 說「要逐欄看就看匯出檔」。"""
-    from app.routes.data import CONTRACT_COLUMNS
-    keys = {key for key, _ in CONTRACT_COLUMNS}
+    from app import table_columns as cols
+
+    # 欄位定義搬到 app/table_columns.py 了（欄位顯示開關，2026-12-30）。
+    # 問的是「全部欄位」，不是目前設定印出來的那些
+    keys = {key for key, _ in cols.export_columns(cols.CONTRACT, hidden=())}
     assert {"bonus_day_of_month", "bonus_status", "rate_coefficient", "bonus_days",
             "receipt_note", "bonus", "bonus_3pct", "bonus_3pct_third", "entry_cost",
             "subtotal", "amount_twd", "doc_no", "remark",
@@ -814,9 +828,11 @@ def test_contract_export_carries_every_column(client, user, session, data):
 
 def test_contract_export_rows_fill_every_declared_column(client, user, session, data):
     """欄位清單與列的 key 不能各列一份 —— 漏一個就匯出一欄空白。"""
-    from app.routes.data import CONTRACT_COLUMNS, _contract_rows
+    from app import table_columns as cols
+    from app.routes.data import _contract_rows
+
     rows = _contract_rows(session.query(Contract).all(), exported={})
-    for key, _ in CONTRACT_COLUMNS:
+    for key, _ in cols.export_columns(cols.CONTRACT, hidden=()):
         assert key in rows[0], key
 
 
@@ -881,7 +897,7 @@ def test_a_span_picks_up_rows_from_every_snapshot_inside_it(client, user, data):
 def test_a_span_that_cuts_through_a_snapshot_only_takes_the_days_in_it(client, user, data):
     """篩的是發放日，不是快照的頭尾 —— 只看 12/20～12/25 就只有 12/22 那一列。"""
     login(client)
-    page = client.get("/periods?period=2026-12-20&period_end=2026-12-25").text
+    page = rows_of(client.get("/periods?period=2026-12-20&period_end=2026-12-25").text)
     assert "22168" in page
     assert "22501" not in page          # 它的發放日是 12-14
 
@@ -972,10 +988,11 @@ def test_a_voided_export_leaves_no_stamp(client, user, data, session):
 
 
 def test_csv_carries_the_export_stamp_too():
-    from app.routes.data import CONTRACT_COLUMNS
+    from app import table_columns as cols
 
-    assert ("export_code", "匯出編號") in CONTRACT_COLUMNS
-    assert ("export_file_name", "匯出檔名") in CONTRACT_COLUMNS
+    columns = cols.export_columns(cols.CONTRACT, hidden=())
+    assert ("export_code", "匯出編號") in columns
+    assert ("export_file_name", "匯出檔名") in columns
 
 
 # ─── 沒快照的期間從總表現算（2026-12-29）──────────────────────────────────
@@ -1022,17 +1039,17 @@ def test_a_snapshot_period_is_not_recomputed(client, user, payable):
 def test_filters_work_on_an_estimate_too(client, user, payable):
     """試算狀態下篩選不能失效，否則就是下一個「為什麼篩了沒反應」。"""
     login(client)
-    assert "22168" in client.get(f"/periods?{ESTIMATE_SPAN}&q=22168").text
-    assert "22168" not in client.get(f"/periods?{ESTIMATE_SPAN}&q=22501").text
+    assert "22168" in rows_of(client.get(f"/periods?{ESTIMATE_SPAN}&q=22168").text)
+    assert "22168" not in rows_of(client.get(f"/periods?{ESTIMATE_SPAN}&q=22501").text)
 
 
 def test_narrowing_the_span_works_on_an_estimate_too(client, user, payable):
     """試算狀態下換一段日期也要跟著變 —— 現算的那一段就是畫面上選的那一段。"""
     login(client)
-    assert "22168" in client.get(
-        "/periods?period=2027-01-22&period_end=2027-01-23").text
-    assert "22168" not in client.get(
-        "/periods?period=2027-01-17&period_end=2027-01-18").text
+    assert "22168" in rows_of(client.get(
+        "/periods?period=2027-01-22&period_end=2027-01-23").text)
+    assert "22168" not in rows_of(client.get(
+        "/periods?period=2027-01-17&period_end=2027-01-18").text)
 
 
 def test_exporting_an_estimate_finalises_it_first(client, user, payable, session):
@@ -1091,7 +1108,7 @@ def test_no_row_is_dated_outside_the_chosen_period(client, user, payable):
 def test_a_bonus_row_is_still_cut_by_the_day(client, user, data):
     """紅利列照舊按發放日切 —— 它那個日期是真的發放日。"""
     login(client)
-    page = client.get("/periods?period=2026-12-20&period_end=2026-12-25").text
+    page = rows_of(client.get("/periods?period=2026-12-20&period_end=2026-12-25").text)
     assert "22168" in page
     assert "22501" not in page          # 它的發放日是 12-14
 
@@ -1287,7 +1304,7 @@ def test_a_long_list_is_paged_at_thirty_rows(client, user, many):
     login(client)
     page = client.get("/contracts").text
     assert "共 35 列 · 第 1 / 2 頁" in page
-    assert "90029" in page and "90030" not in page
+    assert "90029" in rows_of(page) and "90030" not in rows_of(page)
 
 
 def test_the_pager_offers_every_page_in_a_dropdown(client, user, many):
@@ -1321,8 +1338,8 @@ def test_the_second_page_carries_the_rest(client, user, many):
     login(client)
     page = client.get("/contracts?page=2").text
     assert "第 2 / 2 頁" in page
-    assert "90030" in page and "90034" in page
-    assert "90029" not in page
+    assert "90030" in rows_of(page) and "90034" in rows_of(page)
+    assert "90029" not in rows_of(page)
 
 
 def test_the_page_size_can_be_changed(client, user, many):
@@ -1338,7 +1355,7 @@ def test_a_page_size_that_is_not_offered_falls_back_to_the_default(client, user,
     for bad in ("100000", "0", "-1", "abc"):
         page = client.get(f"/contracts?per_page={bad}").text
         assert "第 1 / 2 頁" in page, bad
-        assert "90030" not in page, bad
+        assert "90030" not in rows_of(page), bad
 
 
 def test_a_page_past_the_end_lands_on_the_last_one(client, user, many):
@@ -1365,7 +1382,7 @@ def test_the_weekly_page_is_paged_too(client, user, many):
     login(client)
     page = client.get(f"/periods?{MANY_SPAN}").text
     assert "共 35 列 · 第 1 / 2 頁" in page
-    assert "90030" not in page
+    assert "90030" not in rows_of(page)
 
 
 def test_the_weekly_totals_do_not_move_with_the_page(client, user, many):
@@ -1398,8 +1415,8 @@ def test_showing_one_section_pages_only_that_section(client, user, many):
     login(client)
     page = client.get(f"/periods?{MANY_SPAN}&show=bonus").text
     assert "共 20 列 · 第 1 / 1 頁" in page
-    assert "90019" in page
-    assert "90020" not in page          # 業績區的第一列
+    assert "90019" in rows_of(page)
+    assert "90020" not in rows_of(page)          # 業績區的第一列
     # 合計仍然含兩區，而且畫面上要講出來
     assert "總計 NT$ 5000" in page
     assert "另一區只是沒印出來" in page
@@ -1413,7 +1430,7 @@ def test_an_estimate_is_paged_too(client, user, many):
     assert "試算" in first
     assert "共 35 列 · 第 1 / 2 頁" in first
     assert "共 35 列 · 第 2 / 2 頁" in second
-    assert "90000" in first and "90000" not in second
+    assert "90000" in rows_of(first) and "90000" not in rows_of(second)
 
 
 def test_export_is_not_paged(client, user, many):
@@ -1452,3 +1469,263 @@ def test_the_empty_client_list_spans_exactly_the_columns_on_screen(client, make_
 
     assert "名單還是空的" in body
     assert int(body.split('colspan="')[1].split('"')[0]) == head.count("<th")
+
+
+# ---------------------------------------------------- 欄位顯示開關（全站共用）
+#
+# 設定本身的讀寫與權限在 tests/test_column_settings.py；這裡測的是它對這兩張
+# 畫面與匯出檔的實際影響。
+
+
+def hide(session, table, *keys):
+    """直接寫設定，不走設定頁 —— 這裡測的是結果，不是那張表單。"""
+    from app import table_columns as cols
+
+    cols.save_hidden(session, table, set(keys), actor="robert")
+    session.commit()
+
+
+def test_hidden_column_disappears_from_the_contracts_page(client, user, data, session):
+    from app import table_columns as cols
+
+    login(client)
+    assert "小計" in client.get("/contracts").text
+    hide(session, cols.CONTRACT, "subtotal", *cols.default_hidden(cols.CONTRACT))
+    assert "小計" not in client.get("/contracts").text
+    # 藏的是欄位不是列 —— 合約本身照樣在
+    assert "22168" in client.get("/contracts").text
+
+
+def test_hidden_column_disappears_from_the_contracts_export(client, user, data, session):
+    """畫面與匯出吃同一份設定，不會有「畫面看不到、檔案裡還在」。"""
+    from app import table_columns as cols
+
+    login(client)
+    hide(session, cols.CONTRACT, "subtotal", *cols.default_hidden(cols.CONTRACT))
+    text = download_contracts(client, format="csv").content.decode("utf-8-sig")
+    assert "小計" not in text.splitlines()[0]
+    assert "買入帳號" in text.splitlines()[0]
+
+
+def test_hiding_the_fx_column_takes_the_coefficient_with_it(client, user, data, session):
+    """畫面一格、匯出兩欄的那種：藏了匯率，係數不能自己留在檔案裡。"""
+    from app import table_columns as cols
+
+    login(client)
+    hide(session, cols.CONTRACT, "fx_rate", *cols.default_hidden(cols.CONTRACT))
+    header = download_contracts(client, format="csv").content.decode("utf-8-sig").splitlines()[0]
+    names = header.split(",")
+    assert "匯率" not in names and "係數" not in names
+    # 「人工指定匯率」是另一個欄位（匯出限定），有自己的開關，不被連坐
+    assert "人工指定匯率" in names
+
+
+def test_turning_on_a_default_hidden_column_puts_it_on_the_page(client, user, data, session):
+    """紅利預設不印，打開就要出現 —— 總表的合計要靠它。"""
+    from app import table_columns as cols
+
+    login(client)
+    hidden = set(cols.default_hidden(cols.CONTRACT)) - {"bonus"}
+    hide(session, cols.CONTRACT, *hidden)
+    assert ">紅利<" in client.get("/contracts").text
+
+
+def test_hidden_column_disappears_from_the_weekly_page(client, user, data, session):
+    from app import table_columns as cols
+
+    login(client)
+    header = '<th class="num">MT扣帳(US$)</th>'
+    assert header in client.get(PERIODS).text
+    hide(session, cols.WEEKLY_BONUS, "mt_debit")
+    body = client.get(PERIODS).text
+    assert header not in body
+    # 藏的是欄位不是列 —— 這一段的發放照樣在
+    assert "22168" in body
+    # 篩選列那個同名的區間輸入留著：那是「要篩哪些列」，與印不印無關
+    assert "<label>MT扣帳(US$)</label>" in body
+
+
+def test_the_weekly_crm_file_keeps_its_seven_columns_whatever_is_hidden(
+    client, user, data, session
+):
+    """CRM 範本的欄位不增不減，欄位開關碰不到它。"""
+    from app import table_columns as cols
+
+    login(client)
+    hide(session, cols.WEEKLY_BONUS, "mt_debit", "subtotal", "bonus")
+    lines = download(client, format="csv").content.decode("utf-8").splitlines()
+    assert lines[0] == "direction,target,user_email,account_number,amount,principal_channel,note"
+
+
+# ─── 週表匯出跟著畫面上的「顯示」（2026-12-30 改）────────────────────────
+#
+# 在這之前不管畫面選哪一區，匯出一律兩區都出。改成跟著畫面之後，選了「只看
+# 紅利」按匯出就只出紅利列 —— 所以確認頁要寫出這次出的是哪一區。
+
+
+@pytest.fixture
+def perf3_row(session, data):
+    """在 data 的基礎上補一列業績3%，才有兩區可以分。"""
+    # 一張合約在同一期只能有一列（唯一約束是 contract_id + period_start），
+    # 所以挑 12/19 那一期還沒有列的 22501
+    contract = session.scalars(select(Contract).where(Contract.buy_account == "22501")).one()
+    report = session.scalars(
+        select(WeeklyReport).where(WeeklyReport.period_start == date(2026, 12, 19))
+    ).one()
+    session.add(WeeklyPayout(
+        contract_id=contract.id, report_id=report.id,
+        period_start=date(2026, 12, 19), period_end=date(2026, 12, 25),
+        section="perf3", payout_date=date(2026, 12, 22),
+        bonus_3pct=9_000_000_000, subtotal=9_000_000_000,
+        used_fx_rate="31.74",
+    ))
+    session.commit()
+
+
+def test_weekly_export_covers_both_sections_when_showing_everything(client, user, perf3_row):
+    """沒選區域（＝畫面上兩區都印）時，檔裡就是兩區：紅利 3 列 ＋ 業績 1 列。"""
+    login(client)
+    lines = download(client, format="csv").content.decode("utf-8").splitlines()
+    assert len(lines) == 5  # 表頭 + 4 列
+
+
+def test_weekly_export_only_covers_the_section_on_screen(client, user, perf3_row):
+    """選了只看紅利，出的檔就只有紅利列。
+
+    金額欄固定小計（兩區都有值），所以差別只會來自區域本身。
+    """
+    login(client)
+    lines = download(client, format="csv", show="bonus").content.decode("utf-8").splitlines()
+    assert len(lines) == 4  # 表頭 + 紅利那 3 列，業績那一列沒出
+    assert all(",22501," not in line or "2026-12-12" in line for line in lines[1:])
+
+
+def test_weekly_export_audit_records_which_section_went_out(client, user, perf3_row, session):
+    """show 會改變檔裡有哪些錢，所以它要留在稽核的條件裡。"""
+    from app.models import AuditLog
+
+    login(client)
+    download(client, format="csv", show="bonus")
+    entry = session.scalars(
+        select(AuditLog).where(AuditLog.action == "export.create").order_by(AuditLog.id.desc())
+    ).first()
+    assert entry.detail["filters"]["show"] == "bonus"
+
+
+def test_the_confirm_page_says_which_section_is_going_out(client, user, perf3_row):
+    """少掉一半的錢在 CSV 上看不出來，按下確認之前要看得出來。"""
+    login(client)
+    page = client.get(f"/periods/export?{urlencode({**SPAN, 'show': 'bonus'})}").text
+    assert "只出這一區" in page
+    assert "全部（兩區都出）" in client.get(f"/periods/export?{urlencode(SPAN)}").text
+
+
+# ─── 總和（2026-12-30）──────────────────────────────────────────────────
+#
+# 合計一律另外問一次整個篩選結果，跟頁碼無關：把畫面上這一頁加一加當成總數，
+# 對帳的人會拿它去比 Eda 的合計，然後以為系統少算了錢 —— 少掉的其實在第二頁。
+
+
+def total_row(body: str) -> str:
+    """表格底下那一列合計。"""
+    start = body.index("<tfoot")
+    return body[start:body.index("</tfoot>", start)]
+
+
+def test_contracts_table_has_a_total_row(client, user, data):
+    login(client)
+    row = total_row(client.get("/contracts").text)
+    assert "合計" in row
+    # 100000.00 + 20000.00
+    assert "120000.00" in row
+
+
+def test_the_contract_total_covers_every_page_not_just_this_one(client, user, data):
+    """分頁之後合計不變 —— 它問的是整個篩選結果。"""
+    login(client)
+    assert "120000.00" in total_row(client.get("/contracts?per_page=30").text)
+    one = client.get("/contracts?per_page=30&page=1").text
+    assert one.count("22168") >= 1
+    assert "120000.00" in total_row(one)
+
+
+def test_the_contract_total_follows_the_filter(client, user, data):
+    login(client)
+    row = total_row(client.get("/contracts?q=22501").text)
+    assert "20000.00" in row and "120000.00" not in row
+
+
+def test_turning_on_the_bonus_column_adds_its_total(client, user, data, session):
+    """紅利預設不印；打開之後合計列要跟著多一格。"""
+    from app import table_columns as cols
+
+    login(client)
+    contract = session.scalars(select(Contract).where(Contract.buy_account == "22168")).one()
+    contract.bonus = 5_000_000_000
+    hide(session, cols.CONTRACT, *(set(cols.default_hidden(cols.CONTRACT)) - {"bonus"}))
+    assert "5000.00" in total_row(client.get("/contracts").text)
+
+
+def test_an_all_empty_money_column_totals_to_a_dash(client, user, data):
+    """一列都沒有值的欄位合計是「—」，不是 0 —— 0 看起來像真的算出來是零。"""
+    login(client)
+    assert "—" in total_row(client.get("/contracts").text)
+
+
+def test_the_total_row_skips_hidden_columns(client, user, data, session):
+    """合計列與表頭跑同一份欄位，格數一定對得齊。"""
+    from app import table_columns as cols
+
+    login(client)
+    hide(session, cols.CONTRACT, "amount_usd", *cols.default_hidden(cols.CONTRACT))
+    body = client.get("/contracts").text
+    assert "120000.00" not in total_row(body)
+    import re
+    headers = re.findall(r"<th[ >]", body[:body.index("<tfoot")])
+    assert len(headers) == total_row(body).count("<td")
+
+
+def test_weekly_sections_each_get_their_own_total(client, user, data):
+    """紅利區的合計要跟上面那句文字摘要對得起來。"""
+    login(client)
+    body = client.get(PERIODS).text
+    # 三列紅利：65910 + 13144 + 65000
+    assert "144054" in body.split("<tfoot")[1]
+
+
+def test_the_weekly_total_covers_every_page(client, user, data):
+    login(client)
+    body = client.get(f"{PERIODS}&per_page=30&page=1").text
+    assert "144054" in body.split("<tfoot")[1]
+
+
+# ── 「帳號或姓名」從現有值選 ─────────────────────────────────────────
+def test_keyword_filter_offers_the_values_that_exist(client, user, data):
+    """打字猜不到的值就篩不到東西，而畫面只會變成空的一片。
+
+    所以這一格要把資料庫裡真的有的帳號與姓名列出來讓人挑 —— 挑得到的每一個
+    一定篩得出列。
+    """
+    login(client)
+    body = client.get("/contracts").text
+
+    assert '<datalist id="opt-q">' in body
+    for value in ("22168", "22501", "素", "憶3"):
+        assert f'<option value="{value}">' in body
+
+
+def test_keyword_suggestions_are_on_the_weekly_page_too(client, user, data):
+    """同一個篩選欄位兩頁共用（_SHARED_FILTERS），選項不該只有一邊有。"""
+    login(client)
+    body = client.get("/periods").text
+
+    assert '<datalist id="opt-q">' in body
+    assert '<option value="22168">' in body
+
+
+def test_keyword_is_still_free_text(client, user, data):
+    """選單只是提示：打一半的字照樣篩得到，不要逼人只能選整個值。"""
+    login(client)
+    rows = rows_of(client.get("/contracts?q=221").text)
+
+    assert "22168" in rows and "憶3" not in rows

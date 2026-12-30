@@ -189,6 +189,15 @@ async def confirm_mapping(
             "標題列可能設錯——請到對照設定確認這個來源格式的「標題列號」。",
             "error",
         )
+    if result.odd_account_pairs:
+        # 擋下來不對：帳號連不連號是觀察不是規格。但不講的話，真的打錯一碼
+        # 也沒有任何地方看得出來
+        flash(
+            request,
+            f"有 {result.odd_account_pairs} 列的賣出帳號不是買入帳號 +1，"
+            "請確認這幾列的帳號有沒有打錯。",
+            "info",
+        )
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 

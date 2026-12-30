@@ -18,6 +18,8 @@ from app.routes import data as data_routes
 from app.routes import exports as export_routes
 from app.routes import imports as import_routes
 from app.routes import mappings as mapping_routes
+from app.routes import settings as settings_routes
+from app.routes import stats as stats_routes
 from app.routes import users as user_routes
 from app.schema import describe_pending, pending_revisions
 from app.web import render
@@ -60,6 +62,8 @@ app.include_router(contract_routes.router)
 app.include_router(client_routes.router)
 app.include_router(export_routes.router)
 app.include_router(user_routes.router)
+app.include_router(settings_routes.router)
+app.include_router(stats_routes.router)
 
 
 @app.exception_handler(NotAuthenticated)

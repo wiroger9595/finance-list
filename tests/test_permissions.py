@@ -35,6 +35,9 @@ MATRIX: dict[str, set[str]] = {
     # 人工建檔不走兩段式確認，所以它在財務手上就能完成 —— 但只改得動還沒被
     # 任何批次寫過的合約，而且每次都留稽核
     "contract.edit": {ADMIN, OPERATOR},
+    # 總表／週表要印哪幾欄。會計（財務操作）自己的工作檯面，但設定是全站
+    # 共用的，所以不給審核主管與唯讀
+    "column.manage": {ADMIN, OPERATOR},
     "import.commit": {ADMIN, REVIEWER},
     "import.void": {ADMIN, REVIEWER},
     "export.confirm": {ADMIN, REVIEWER},

@@ -25,7 +25,19 @@
   <div class="field {% if f.kind in ('text', 'select', 'presence') %}one{% else %}two{% endif %}">
     <label>{{ f.label }}</label>
     {% if f.kind == 'text' %}
-      <input name="{{ f.name }}" value="{{ values.get(f.name, '') }}" placeholder="包含…">
+      {# 有現成的值就掛上去讓人挑。用 datalist 不用 select：挑得到完整的值，
+         也還能只打一半（「221」要篩得到 22168）—— 換成 select 就只剩「選一個
+         完整的值」這條路，而那一格本來就是拿來打片段的。 #}
+      {% set suggestions = options.get(f.name, []) %}
+      <input name="{{ f.name }}" value="{{ values.get(f.name, '') }}" placeholder="包含…"
+             {% if suggestions %}list="opt-{{ f.name }}"{% endif %}>
+      {% if suggestions %}
+      <datalist id="opt-{{ f.name }}">
+        {% for value, label in suggestions %}
+        <option value="{{ value }}">{% if label != value %}{{ label }}{% endif %}</option>
+        {% endfor %}
+      </datalist>
+      {% endif %}
     {% elif f.choices %}
       <select name="{{ f.name }}">
         <option value="">全部</option>
@@ -60,22 +72,6 @@
     {% endfor %}
   </div>
   {% endfor %}
-
-  {% if sections %}
-  {# 「畫面上看哪一區」，不是篩選條件 —— 選了只看紅利，按匯出出的還是整段
-     （紅利＋業績3%）。匯出是要上傳 CRM 的一批錢，因為看畫面時順手選了一區
-     就少匯一半，沒有人會在 CSV 上發現。（使用者決定，2026-12-30）
-
-     data-keep：按「清除」清的是篩選條件，不是你正在看哪一區。 #}
-  <div class="field one">
-    <label>顯示</label>
-    <select name="show" data-keep>
-      {% for key, label in sections %}
-      <option value="{{ key }}" {% if values.get('show', '') == key %}selected{% endif %}>{{ label }}</option>
-      {% endfor %}
-    </select>
-  </div>
-  {% endif %}
 
   {% if amount_fields %}
   {# 匯出的是 CRM 出入金格式，金額取哪一欄由這裡決定。data-keep：按「清除」時
@@ -119,5 +115,30 @@
       {% endif %}
     </span>
   </div>
+  {% if sections %}
+  {# 「畫面上看哪一區」，不是篩選條件 —— 選了只看紅利，按匯出出的還是整段
+     （紅利＋業績3%）。匯出是要上傳 CRM 的一批錢，因為看畫面時順手選了一區
+     就少匯一半，沒有人會在 CSV 上發現。（使用者決定，2026-12-30）
+
+     排在「清除」底下、自己佔一整列：它夾在十幾個篩選欄位中間時沒有人找得
+     到（使用者決定，2026-12-30）。
+
+     用 radio 而不是下拉：三個選項全部攤開來，不必點開才知道有得選。name
+     都是 show，FormData 只收被選中的那一個，送出去的參數跟原本的下拉一樣。
+
+     data-keep：按「清除」清的是篩選條件，不是你正在看哪一區。 #}
+  <div class="field sections">
+    <label>顯示</label>
+    <div class="segmented">
+      {% for key, label in sections %}
+      <label class="segment">
+        <input type="radio" name="show" value="{{ key }}" data-keep
+               {% if values.get('show', '') == key %}checked{% endif %}>
+        <span>{{ label }}</span>
+      </label>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
 </form>
 {% endmacro %}

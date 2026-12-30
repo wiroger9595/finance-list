@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import secrets
+from collections.abc import Iterable
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -74,6 +75,27 @@ def count_by_name(session: Session, name: str) -> int:
     return session.scalar(
         select(func.count()).select_from(Client).where(Client.name == _clean(name))
     ) or 0
+
+
+def codes_by_name(session: Session, names: Iterable[str]) -> dict[str, str]:
+    """姓名 → 客戶編號，只收**唯一對得到**的那些。
+
+    匯入靠它把合約關到客戶：來源檔只有姓名，而姓名後面那個尾碼（客戶BA／
+    客戶BA2／客戶BA5）就是為了不重複才加的，對得到唯一一位時關上去是安全的。
+
+    同名的一律不收。沒有人能決定是哪一位，猜一個關上去比留空白糟 —— 留空白
+    在畫面上會標「未關聯」等人處理，關錯了不會有任何人發現。
+
+    整批查一次：Turso 每個 statement 一次網路往返，逐列查 500 列就是 500 次。
+    """
+    wanted = {_clean(n) for n in names if _clean(n)}
+    if not wanted:
+        return {}
+    found: dict[str, str | None] = {}
+    for c in session.scalars(select(Client).where(Client.name.in_(wanted))):
+        # 第二次遇到同一個名字就把它打掉，不是留第一位
+        found[c.name] = None if c.name in found else c.code
+    return {name: code for name, code in found.items() if code is not None}
 
 
 def list_clients(session: Session) -> list[Client]:

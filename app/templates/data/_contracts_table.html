@@ -1,64 +1,91 @@
 {# 單獨回得了的表格片段：即時篩選只換這一塊，整頁重畫游標會跳掉 #}
+
+{# 一格的內容。表頭與格子都跑同一份 columns，所以欄位開關改完兩邊一定對得齊
+   —— 分成兩份清單的話，關掉一欄只少了表頭或只少了格子，整張表會錯位。
+
+   寫成一條 if/elif 而不是每欄一個 macro：這些格子的差別只在「怎麼印」，
+   擺在一起看得出哪幾欄是特別的。 #}
+{% macro cell(c, r, exported_map, user) -%}
+  <td{% if c.num %} class="num"{% elif c.key == 'exported' %} class="mono"{% endif %}>
+  {%- if c.key == 'trade_date' -%}
+    {{ r.trade_date }}
+  {%- elif c.key == 'buy_account' -%}
+    {{ r.buy_account }}
+  {%- elif c.key == 'sell_account' -%}
+    {{ r.sell_account or '—' }}
+  {%- elif c.key == 'client_name' -%}
+    {# 顯示客戶當下的名字（關聯是客戶編號）—— 客戶改名時所有合約一起跟上。
+       關聯不到的退回檔案原文並標示，那通常是匯入帶進了名單上沒有的人 #}
+    {{ r.display_client }}
+    {%- if r.client_code is none and r.client_name %} <span class="tag parsed" title="這個名字不在客戶名單裡">未關聯</span>{% endif -%}
+  {%- elif c.key == 'amount_usd' -%}
+    {% if r.amount_usd is not none %}{{ r.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}
+  {%- elif c.key == 'bonus_day' -%}
+    {# 號數存整數，這裡還原成來源檔的寫法；沒有號數就是出金／平倉那一類 #}
+    {%- if r.bonus_day_of_month is not none -%}
+    每月 {{ '%02d' % r.bonus_day_of_month }} 號
+    {%- elif r.bonus_status -%}
+    {{ r.bonus_status }}
+    {%- else -%}<span class="null">—</span>{%- endif -%}
+  {%- elif c.key == 'fx_rate' -%}
+    {# 人工指定的匯率蓋過檔案的值，但原文要留著 —— 列 86 的 HKD7.83651 是
+       Eda 標記「這列要人工指定」的寫法，不是髒資料 #}
+    {%- if r.override_fx_rate -%}
+    {{ r.override_fx_rate }}<div class="hint">檔案原文 {{ r.fx_rate or '—' }}</div>
+    {%- else -%}{{ r.fx_rate or '—' }}{%- endif -%}
+    {%- if r.override_rate_coefficient -%}
+    <div class="hint">係數 {{ r.override_rate_coefficient }}（檔案 {{ r.rate_coefficient or '—' }}）</div>
+    {%- endif -%}
+  {%- elif c.key == 'exported' -%}
+    {# 編號在上（對得回 /exports），檔名在下（對得回手上那個檔） #}
+    {%- set seen = exported_map.get(r.id) -%}
+    {%- if seen -%}
+    {{ seen[0] }}<div class="hint">{{ seen[1] }}</div>
+    {%- else -%}<span class="not-exported">尚未匯出</span>{%- endif -%}
+  {%- elif c.key == 'source' -%}
+    {# 手動建的合約還沒被任何一份檔案寫過，所以還能改。被總表覆蓋之後
+       is_manual 自己會變成 false，這個連結跟著消失 #}
+    {%- if r.is_manual -%}
+    <span class="tag parsed">手動</span>
+    {%- if user.can('contract.edit') %} <a href="/contracts/{{ r.id }}/edit">編輯</a>{% endif -%}
+    {%- else -%}<span class="null">匯入</span>{%- endif -%}
+  {%- else -%}
+    {# 預設印法：天數、附註、合約帳號、備註照原樣，金額那幾欄（紅利、3%/3、
+       進場耗損、小計、台幣金額）套金額格式 #}
+    {%- set value = r[c.key] -%}
+    {%- if value is none -%}<span class="null">—</span>
+    {%- elif c.money -%}{{ value | usd }}
+    {%- else -%}{{ value }}{%- endif -%}
+  {%- endif -%}
+  </td>
+{%- endmacro %}
+
 <div class="scroll" data-table>
 <table>
   <thead><tr>
-    <th>進場日期</th><th>買入帳號</th><th>賣出帳號</th><th>姓名</th>
-    <th class="num">金額(US$)</th><th>紅利日</th><th class="num">匯率</th>
-    <th class="num">小計</th><th>已匯出</th><th>來源</th>
+    {% for c in columns %}<th{% if c.num %} class="num"{% endif %}>{{ c.label }}</th>{% endfor %}
   </tr></thead>
   <tbody>
-  {% for c in rows %}
-  <tr>
-    <td>{{ c.trade_date }}</td>
-    <td>{{ c.buy_account }}</td>
-    <td>{{ c.sell_account or '—' }}</td>
-    {# 顯示客戶當下的名字（關聯是客戶編號）—— 客戶改名時所有合約一起跟上。
-       關聯不到的退回檔案原文並標示，那通常是匯入帶進了名單上沒有的人 #}
-    <td>
-      {{ c.display_client }}
-      {%- if c.client_code is none and c.client_name %} <span class="tag parsed" title="這個名字不在客戶名單裡">未關聯</span>{% endif -%}
-    </td>
-    <td class="num">{% if c.amount_usd is not none %}{{ c.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
-    {# 號數存整數，這裡還原成來源檔的寫法；沒有號數就是出金／平倉那一類 #}
-    <td>
-      {%- if c.bonus_day_of_month is not none -%}
-      每月 {{ '%02d' % c.bonus_day_of_month }} 號
-      {%- elif c.bonus_status -%}
-      {{ c.bonus_status }}
-      {%- else -%}<span class="null">—</span>{%- endif -%}
-    </td>
-    {# 人工指定的匯率蓋過檔案的值，但原文要留著 —— 列 86 的 HKD7.83651 是
-       Eda 標記「這列要人工指定」的寫法，不是髒資料 #}
-    <td class="num">
-      {%- if c.override_fx_rate -%}
-      {{ c.override_fx_rate }}<div class="hint">檔案原文 {{ c.fx_rate or '—' }}</div>
-      {%- else -%}{{ c.fx_rate or '—' }}{%- endif -%}
-      {%- if c.override_rate_coefficient -%}
-      <div class="hint">係數 {{ c.override_rate_coefficient }}（檔案 {{ c.rate_coefficient or '—' }}）</div>
-      {%- endif -%}
-    </td>
-    <td class="num">{% if c.subtotal is not none %}{{ c.subtotal | usd }}{% else %}<span class="null">—</span>{% endif %}</td>
-    {# 編號在上（對得回 /exports），檔名在下（對得回手上那個檔） #}
-    <td class="mono">
-      {%- set seen = exported_map.get(c.id) -%}
-      {%- if seen -%}
-      {{ seen[0] }}<div class="hint">{{ seen[1] }}</div>
-      {%- else -%}<span class="not-exported">尚未匯出</span>{%- endif -%}
-    </td>
-    {# 手動建的合約還沒被任何一份檔案寫過，所以還能改。被總表覆蓋之後
-       is_manual 自己會變成 false，這個連結跟著消失 #}
-    <td>
-      {%- if c.is_manual -%}
-      <span class="tag parsed">手動</span>
-      {%- if user.can('contract.edit') %} <a href="/contracts/{{ c.id }}/edit">編輯</a>{% endif -%}
-      {%- else -%}<span class="null">匯入</span>{%- endif -%}
-    </td>
-    {# 帶著帳號跳去週表：看這張合約這一期（或最近產生的那一期）發了多少 #}
-  </tr>
+  {% for r in rows %}
+  <tr>{% for c in columns %}{{ cell(c, r, exported_map, user) }}{% endfor %}</tr>
   {% else %}
-  <tr><td colspan="10" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
+  <tr><td colspan="{{ columns | length }}" class="empty">{% if values %}沒有符合條件的合約。{% else %}還沒有任何合約。{% endif %}</td></tr>
   {% endfor %}
   </tbody>
+  {# 合計列。問的是整個篩選結果不是這一頁 —— 這一頁加一加當成總數，對帳的人
+     會拿它去比 Eda 的合計，然後以為系統少算了錢。
+
+     跑同一份 columns：關掉一欄，表頭、格子與這一列一起少一格，不會錯位。
+     沒有任何一列有值時印「—」，不印 0 —— 0 看起來像真的算出來是零。 #}
+  <tfoot><tr>
+    {%- for c in columns %}
+    <td{% if c.num %} class="num"{% endif %}>
+      {%- if loop.first %}合計
+      {%- elif c.money %}{% if totals.get(c.key) is not none %}{{ totals[c.key] | usd }}{% else %}<span class="null">—</span>{% endif %}
+      {%- endif -%}
+    </td>
+    {%- endfor %}
+  </tr></tfoot>
 </table>
 </div>
 {# 分頁列與列數一起放進 data-count：filters.js 換掉的就是這一塊，分在兩處的話

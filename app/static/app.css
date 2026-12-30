@@ -5,6 +5,9 @@
   --muted: #6b7280;
   --line: #dfe3e8;
   --accent: #1f5fbf;
+  /* 統計圖的系列色。四個系列固定順序：入金／出金／3%%/3／進場耗損 */
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100;
+  --grid: #e1e0d9; --axis: #c3c2b7;
   --bad: #b4232c;
   --good: #1a7f46;
   --warn-bg: #fdf3d8;
@@ -15,6 +18,8 @@
     --bg: #15181d; --card: #1d2127; --ink: #e8eaed; --muted: #9aa3ae;
     --line: #2e343c; --accent: #6fa8ff; --bad: #ff7b7b; --good: #5bd48a;
     --warn-bg: #3a3320; color-scheme: dark;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+    --grid: #2c2c2a; --axis: #383835;
   }
 }
 * { box-sizing: border-box; }
@@ -81,6 +86,10 @@ table { width: 100%; border-collapse: collapse; background: var(--card);
 th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 th { font-size: 12px; color: var(--muted); font-weight: 600; background: var(--bg); }
 tr:last-child td { border-bottom: 0; }
+/* 合計列。粗一條上框線跟資料列分開 —— 不分開的話它看起來像最後一筆資料，
+   而那一列的數字是整個篩選結果的總和，不是某一張合約的錢 */
+tfoot td { border-top: 2px solid var(--line); border-bottom: 0;
+  font-weight: 600; background: var(--bg); }
 /* 數字欄用等寬右對齊，掃視時位數才對得齊 */
 .num { text-align: right; font-variant-numeric: tabular-nums;
   font-family: ui-monospace, "SF Mono", Menlo, monospace; }
@@ -157,6 +166,21 @@ dl.meta dd { margin: 0; }
 .filters .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 /* 起訖兩格的欄位需要兩倍寬度，否則日期選擇器會被擠到看不見 */
 .filters .field.two { grid-column: span 2; }
+/* 「顯示」自己佔一整列、排在「清除」底下：它是「要看哪一張表」，不是篩選
+   條件，夾在欄位中間沒有人找得到。 */
+.filters .field.sections { grid-column: 1 / -1; }
+.filters .segmented { display: inline-flex; flex-wrap: wrap; gap: 4px;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; }
+.filters .segment { position: relative; }
+/* radio 本身藏起來但留在原位（不是 display:none）—— 鍵盤 Tab 與 :focus-visible
+   都還要用得到它 */
+.filters .segment input { position: absolute; inset: 0; opacity: 0; margin: 0;
+  width: 100%; height: 100%; cursor: pointer; }
+.filters .segment span { display: block; padding: 6px 16px; border-radius: 6px;
+  color: var(--muted); white-space: nowrap; user-select: none; }
+.filters .segment input:checked + span { background: var(--accent); color: #fff; }
+.filters .segment input:focus-visible + span { box-shadow: 0 0 0 3px rgba(31, 95, 191, .15); }
+.filters .segment input:not(:checked):hover + span { color: inherit; }
 .filters label { color: var(--muted); font-size: 12px; }
 .filters input, .filters select {
   font: inherit; color: inherit; background: var(--bg);
@@ -200,6 +224,26 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 .pager .button[aria-disabled="true"] { opacity: .45; cursor: not-allowed; pointer-events: none; }
 
 
+/* ── 欄位顯示設定 ─────────────────────────────────────────────────────
+   一張表一張卡片，勾選框排成多欄的格子。固定 minmax 不用等寬：欄位名長短
+   差很多（「進場日期」對「人工指定」），等寬會在短名字後面留一大片空白，
+   看起來像少了什麼。*/
+.columns {
+  background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+  padding: 4px 18px 16px; margin: 16px 0;
+}
+.columns h2 { margin-top: 16px; }
+.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+          gap: 8px 16px; margin-top: 12px; }
+/* 整行可點：只有勾選框那 13px 可點的話，在觸控螢幕上要對很久 */
+.check { display: flex; align-items: baseline; gap: 8px; padding: 6px 8px;
+         border-radius: 6px; cursor: pointer; }
+.check:hover { background: var(--warn-bg); }
+.check input { margin: 0; }
+/* 「匯出：匯率、係數」那行小字接在欄位名後面，不另起一行 —— 另起一行的話
+   每一格高度不一，整個格子會長短不齊 */
+.check .hint { margin: 0; font-size: 12px; }
+
 /* ── 窄螢幕 ───────────────────────────────────────────────────────────
    平板直握以下，區間欄位不再佔兩格 —— 兩格寬在 400px 的螢幕上就是整頁寬，
    反而讓每個欄位各佔一行。*/
@@ -218,4 +262,92 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
   /* 手機直握：一欄到底，區間的兩格並排仍然塞得下（各約 140px） */
   .filters { grid-template-columns: 1fr; }
   .filters .field.two { grid-column: auto; }
+}
+
+/* ── 統計頁 ─────────────────────────────────────────────────────────
+   期間是每張卡自己的（見 app/routes/stats.py）：標題在左、日期靠右貼齊，
+   不混進上面那排全頁篩選 —— 混進去就又變成「一組日期管全部」。 */
+.stats-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.stats-head > div:first-child { min-width: 0; }
+.stats-head h2 { margin: 0 0 2px; font-size: 15px; }
+.stats-head .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 10px; }
+.tilehead { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
+.tilehead h2 { margin: 0; font-size: 13px; font-weight: 500; color: var(--muted); }
+.rangepick { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+.rangepick > label { font-size: 12px; color: var(--muted); }
+.rangepick .range { display: inline-flex; align-items: center; gap: 6px; }
+.rangepick input[type="date"] { margin-top: 0; font-size: 13px; padding: 4px 8px; }
+.rangepick .dash { color: var(--muted); }
+.rangepick .warn { font-size: 12px; color: var(--bad); min-height: 1em; }
+.quick { display: inline-flex; gap: 4px; }
+.quick button {
+  font: inherit; font-size: 12px; padding: 3px 9px; border: 1px solid var(--line);
+  border-radius: 999px; background: transparent; color: var(--muted); cursor: pointer;
+}
+.quick button:hover { color: var(--ink); }
+.quick button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.tiles .tile {
+  background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px;
+}
+.tiles .tile .k { font-size: 12px; color: var(--muted); }
+.tiles .tile .v { font-size: 23px; margin-top: 2px; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.tiles .tile .d { font-size: 12px; color: var(--muted); margin-top: 1px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+.two > .card { margin: 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 2px 0 8px; font-size: 12.5px; color: var(--muted); }
+.legend .lg { display: inline-flex; align-items: center; gap: 6px; }
+.legend .lg i { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+.legend .c1 { background: var(--s1); } .legend .c2 { background: var(--s2); }
+.legend .c3 { background: var(--s3); } .legend .c4 { background: var(--s4); }
+.legend .cline { background: var(--s3); height: 3px; border-radius: 2px; }
+.legend .cnet, .legend .cbal { background: var(--ink); height: 3px; border-radius: 2px; }
+.legend .chatch { border: 1px solid var(--axis); background: transparent; }
+
+/* SVG 的樣式全包在 .chart 底下：grid / tick 這種通用名放到全域會撞到別頁 */
+.chart svg { display: block; }
+.chart .grid { stroke: var(--grid); stroke-width: 1; }
+.chart .zero { stroke: var(--axis); stroke-width: 1.5; }
+.chart .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart .panel-label, .chart .axis-title { fill: var(--muted); font-size: 11px; }
+.chart .s1 { fill: var(--s1); } .chart .s2 { fill: var(--s2); }
+.chart .s3 { fill: var(--s3); } .chart .s4 { fill: var(--s4); }
+.chart .s3line { fill: none; stroke: var(--s3); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+/* 折線壓在長條上時描一圈底色，不然兩條線交會處看不出誰在上面 */
+.chart .s3-ring { fill: none; stroke: var(--card); stroke-width: 6; stroke-linejoin: round; stroke-linecap: round; }
+.chart .s3-dot { fill: var(--s3); stroke: var(--card); stroke-width: 2; }
+.chart .bal, .chart .net { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; }
+.chart .bal-ring, .chart .net-ring { fill: none; stroke: var(--card); stroke-width: 6; stroke-linejoin: round; }
+.chart .bal-dot, .chart .net-dot { fill: var(--ink); stroke: var(--card); stroke-width: 2; }
+.chart .bal-hit { fill: transparent; }
+.chart .endlabel, .chart .peak { fill: var(--ink); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.chart .rowlabel { fill: var(--ink); font-size: 12px; }
+.chart .rowlabel.muted, .chart .rowval.muted { fill: var(--muted); }
+.chart .rowval { fill: var(--ink); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart .hatchline { stroke: var(--axis); stroke-width: 1; }
+.chart .uncovered { opacity: 0.55; }
+.chart .uncovered-label { fill: var(--muted); font-size: 11px; }
+.chart [data-tip] { cursor: default; }
+.chart .tableview { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.chart .tableview summary { font-size: 12.5px; color: var(--muted); cursor: pointer; }
+.chart .tableview .scroll { margin-top: 8px; }
+
+/* 游標旁的數值。position: fixed 才不會被卡片的 overflow 裁掉 */
+#tip {
+  position: fixed; pointer-events: none; background: var(--card); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14); opacity: 0; transition: opacity 0.08s;
+  z-index: 9; font-variant-numeric: tabular-nums; white-space: nowrap; left: 0; top: 0;
+}
+/* 並排的兩張窄卡只有一半寬：標題與日期並排會把說明擠成四五行，改成上下排 */
+.two .stats-head { flex-direction: column; gap: 0; }
+.two .rangepick { align-items: flex-start; margin-bottom: 10px; }
+.two .stats-head .sub { margin-bottom: 6px; }
+@media (max-width: 900px) {
+  .tiles { grid-template-columns: repeat(2, 1fr); }
+  .two { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .stats-head { flex-direction: column; }
+  .rangepick { align-items: flex-start; }
 }

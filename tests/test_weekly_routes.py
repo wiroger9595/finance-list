@@ -48,8 +48,10 @@ def test_週表頁顯示系統算出來的那一期(client, user, contracts):
     page = client.get(f"/periods?period={PERIOD}&period_end={PERIOD_END}")
     assert page.status_code == 200
     assert "系統從總表算出來的" in page.text
-    assert "客戶AM5" in page.text
-    assert "客戶ZZ9" not in page.text
+    # 篩選列的 datalist 會列出現有的帳號與姓名，判斷列在不在只能看表格那一塊
+    shown = page.text.split("data-table", 1)[-1]
+    assert "客戶AM5" in shown
+    assert "客戶ZZ9" not in shown
 
 
 def test_總表頁沒有逐列的發放連結(client, user, contracts):

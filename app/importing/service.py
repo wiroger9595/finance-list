@@ -21,6 +21,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.audit import record_action
+from app.contracts import account_name_conflicts, odd_account_pairs
 from app.errors import is_unique_violation
 from app.permissions import can_self_commit
 from app.importing.mapper import (
@@ -84,6 +85,8 @@ class PreviewResult:
     blank_rows_skipped: int
     # > 0 代表有非空儲存格因超出標題欄數被捨棄，幾乎都是 header_row 設錯
     cells_dropped: int = 0
+    # 賣出帳號不是買入帳號 +1 的列數。不擋，但要講一聲（見 odd_account_pairs）
+    odd_account_pairs: int = 0
     decisions: list[RowDecision] = field(default_factory=list)
 
 
@@ -321,6 +324,35 @@ def apply_mapping(
                 for err in mapped.errors
             )
 
+    # 跨列的檢查放在這裡，不放 map_row：一列自己看不出帳號被配給了兩個姓名。
+    # 擺在寫進 raw_record 之前，衝突的列才不會先被收進去又要再撈出來。
+    conflicts = account_name_conflicts(
+        (r["source_row_number"], r["normalized"]) for r in records
+    )
+    if conflicts:
+        name_column = pairs.get("client_name")
+        kept = []
+        for record in records:
+            reason = conflicts.get(record["source_row_number"])
+            if reason is None:
+                kept.append(record)
+                continue
+            errors.append(
+                {
+                    "batch_id": batch.id,
+                    "row_number": record["source_row_number"],
+                    "column_name": name_column,
+                    "reason": reason,
+                    "raw_text": str(record["raw"].get(name_column)),
+                }
+            )
+        records = kept
+        errors.sort(key=lambda e: e["row_number"])
+
+    odd_pairs = odd_account_pairs(
+        (r["source_row_number"], r["normalized"]) for r in records
+    )
+
     bulk_insert(session, RawRecord, records)
     bulk_insert(session, ImportErrorRow, errors)
 
@@ -344,6 +376,7 @@ def apply_mapping(
         batch=batch,
         blank_rows_skipped=parsed.blank_rows_skipped,
         cells_dropped=parsed.cells_dropped,
+        odd_account_pairs=len(odd_pairs),
         decisions=decisions,
     )
 

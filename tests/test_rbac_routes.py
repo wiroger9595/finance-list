@@ -113,7 +113,9 @@ def test_the_guarded_route_count_matches_the_spec():
     #      GET/POST /contracts/{id}/edit，2026-12-30）
     # 38 = 33 + 客戶主檔五個（GET /clients、GET /clients/new、POST /clients、
     #      GET/POST /clients/{id}/edit，2026-12-30）
-    assert len(routes) == 38
+    # 40 = 38 + 欄位顯示設定兩個（GET/POST /settings/columns，2026-12-30）
+    # 42 = 40 + 統計頁兩個（GET /stats、GET /stats/panel/{name}，2026-12-30）
+    assert len(routes) == 42
     # 數權限不數路徑前綴：/contracts 底下還有總表列表與匯出那三個，它們是
     # data.view / export.preview，不是建檔的端點。
     # 八個 = 人工建合約四個 + 客戶主檔四個（名單本身是 data.view）

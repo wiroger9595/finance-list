@@ -218,3 +218,29 @@ def test_sheet_index_picks_the_last_sheet():
 
     result = parse_file(buf.getvalue(), "xlsm", None, 1, -1)
     assert result.columns == ["日 期", "MT扣帳"]
+
+
+def test_trailing_unnamed_columns_that_hold_data_are_kept():
+    """欄名列只寫到一半、後面幾欄有資料沒欄名 —— 總表的合約帳號就是這樣。
+
+    砍掉的話那幾欄在對照頁上連選都選不到，整欄無聲消失。
+    """
+    rows = [
+        ["日 期", "帳 號", "姓 名"],
+        ["2026-12-21", 22168, "素", "WV 1392"],
+        ["2026-12-10", 22506, "涼2", "WI 1043"],
+    ]
+    result = parse_xlsx(xlsx_bytes(rows), header_row=1)
+
+    assert result.columns == ["日 期", "帳 號", "姓 名", "(未命名欄位 4)"]
+    assert result.rows[0].values["(未命名欄位 4)"] == "WV 1392"
+    assert result.cells_dropped == 0
+
+
+def test_trailing_unnamed_columns_without_data_stay_out():
+    """Excel 尾端拖著空欄是常態。全部留下來的話對照頁會多出一排選不到的欄位。"""
+    rows = [
+        ["日 期", "姓 名", None, None],
+        ["2026-12-21", "素", None, None],
+    ]
+    assert parse_xlsx(xlsx_bytes(rows), header_row=1).columns == ["日 期", "姓 名"]
