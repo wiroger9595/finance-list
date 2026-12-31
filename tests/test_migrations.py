@@ -72,6 +72,115 @@ def _count(engine, table: str) -> int:
         return conn.execute(text(f"SELECT count(*) FROM {table}")).scalar_one()
 
 
+# 重建 contract 那一支（拿掉 uq_contract_identity），以及它的前一支
+REBUILD, REBUILD_PARENT = "e3b7c05a4821", "a4f72c9b015e"
+
+# 修復 contract_lots 那一支，以及它的前一支
+REPAIR_LOTS, REPAIR_LOTS_PARENT = "c8a3e71f45d0", "d2f41b8c90ae"
+
+
+@pytest.fixture
+def at_repair_parent(tmp_path, monkeypatch):
+    import app.db
+
+    engine = create_engine(f"sqlite:///{tmp_path}/repair.db", future=True)
+    monkeypatch.setattr(app.db, "engine", engine)
+    config = Config(str(BASE_DIR / "alembic.ini"))
+    config.set_main_option("script_location", str(BASE_DIR / "migrations"))
+    command.upgrade(config, REPAIR_LOTS_PARENT)
+    yield engine, config
+    engine.dispose()
+
+
+def _drop_lots(engine):
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE contract_lots"))
+
+
+def test_a_missing_contract_lots_is_rebuilt(at_repair_parent):
+    """正式庫上 contract_lots 整張不見了，匯入與總表因此 500。
+
+    2026-12-31：Turso 上這張表消失（alembic 停在 head，沒有任何 upgrade 會刪
+    它），而 Contract.lots 這個 relationship 一被碰到就丟 no such table ——
+    /contracts 開不起來、匯入寫不進去。與 35f73e7d069c 修 raw_record 同一種
+    環境漂移，修法也一樣。
+    """
+    engine, config = at_repair_parent
+    _drop_lots(engine)
+
+    command.upgrade(config, REPAIR_LOTS)
+
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO contract (id, buy_account, trade_date, created_at, updated_at)"
+            " VALUES (1, '50001', '2026-01-02', '2026-01-02', '2026-01-02')"
+        ))
+        conn.execute(text(
+            "INSERT INTO contract_lots (contract_id, lots) VALUES (1, '12')"
+        ))
+    assert _count(engine, "contract_lots") == 1
+
+
+def test_repairing_lots_leaves_an_existing_table_alone(at_repair_parent):
+    """全新環境上這張表本來就在，這支仍然會跑到 —— 不能把資料洗掉。"""
+    engine, config = at_repair_parent
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO contract (id, buy_account, trade_date, created_at, updated_at)"
+            " VALUES (1, '50001', '2026-01-02', '2026-01-02', '2026-01-02')"
+        ))
+        conn.execute(text(
+            "INSERT INTO contract_lots (contract_id, lots) VALUES (1, '12')"
+        ))
+
+    command.upgrade(config, REPAIR_LOTS)
+
+    assert _count(engine, "contract_lots") == 1
+
+
+@pytest.fixture
+def before_the_rebuild(tmp_path, monkeypatch):
+    import app.db
+
+    engine = create_engine(f"sqlite:///{tmp_path}/rebuild.db", future=True)
+    monkeypatch.setattr(app.db, "engine", engine)
+    config = Config(str(BASE_DIR / "alembic.ini"))
+    config.set_main_option("script_location", str(BASE_DIR / "migrations"))
+    command.upgrade(config, REBUILD_PARENT)
+
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=ON"))
+        conn.execute(text(
+            "INSERT INTO contract (id, buy_account, trade_date, created_at, updated_at)"
+            " VALUES (1, '50001', '2026-01-02', '2026-01-02', '2026-01-02')"
+        ))
+        conn.execute(text(
+            "INSERT INTO contract_lots (contract_id, lots) VALUES (1, '12')"
+        ))
+    yield engine, config
+    engine.dispose()
+
+
+def test_rebuilding_contract_does_not_take_its_children_with_it(before_the_rebuild):
+    """重建 contract 不得順手刪掉掛在它底下的資料。
+
+    batch_alter_table 在 SQLite 上是「建新表→搬資料→DROP 舊表→改名」，而
+    contract_lots 與 weekly_payout 掛的是 ON DELETE CASCADE —— 那個 DROP 會把
+    它們整批帶走。2026-12-31 在正式庫上真的發生過：308 筆手數與 106 筆週表
+    快照就是這樣沒的，而 migration 從頭到尾沒有報任何錯。
+
+    手數重匯就回來、週表快照重跑就有 —— 那次沒有永久損失。但下一支重建
+    contract 的 migration 不會這麼好運。
+    """
+    engine, config = before_the_rebuild
+    assert _count(engine, "contract_lots") == 1
+
+    command.upgrade(config, REBUILD)
+
+    assert _count(engine, "contract") == 1
+    assert _count(engine, "contract_lots") == 1, "合約還在，掛在它底下的手數卻沒了"
+
+
 def test_clearing_contracts_also_clears_the_export_lines_pointing_at_them(at_parent):
     """合約被清掉，指著它們的匯出列不能留下來。
 

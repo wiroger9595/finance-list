@@ -1,8 +1,11 @@
 """統計頁的數字。
 
-釘死四件最容易悄悄錯掉的事：總表的負數列有沒有被認成出金（而不是負的入金）、
-快照上的台幣有沒有換回美元、週表還沒產到的那一段有沒有被當成 0、以及四張圖的
-合計彼此對不對得起來。
+釘死三件最容易悄悄錯掉的事：總表的負數列有沒有被認成出金（而不是負的入金）、
+美元的那幾欄（入金、出金、MT 扣帳）有沒有乘成台幣、以及四張圖的合計彼此對不
+對得起來。
+
+發放的數字 2026-12-31 起即時從總表算（weekly.generate），不再讀快照 ——
+所以這裡的合約要帶齊匯率、紅利日、係數與天數，不然產生器算不出那一期。
 """
 
 from __future__ import annotations
@@ -11,49 +14,45 @@ from datetime import date, timedelta
 
 import pytest
 
-from app import stats
-from app.models import Client, Contract, WeeklyPayout, WeeklyReport
+from app import charts, stats
+from app.models import Client, Contract
 
 USD = 1_000_000  # micros
+FX = "31.0"      # 這一份 fixture 一律用它，台幣金額才算得出整數
 
 
-def payout(contract_id, day, *, subtotal, fx="31.0", mt=None, report_id=1,
-           bonus=None, perf3=None, third=None, cost=None):
-    """一列發放。金額給的是台幣元，比照快照存成 micros。"""
-    return WeeklyPayout(
-        contract_id=contract_id, period_start=day, period_end=day,
-        section="bonus", payout_date=day,
-        bonus=bonus and bonus * USD, bonus_3pct=perf3 and perf3 * USD,
-        bonus_3pct_third=third and third * USD, entry_cost=cost and cost * USD,
-        subtotal=subtotal * USD, mt_debit=mt and mt * USD,
-        used_fx_rate=fx, report_id=report_id,
+def contract(id, day, usd, code=None, *, bonus_day=20, fx=FX, **kw):
+    """一張合約。算錢要的四欄（匯率、紅利日、係數、天數）預設帶齊。
+
+    不帶齊的話 weekly.generate 會把它擋下來（算進 unconvertible），整份
+    fixture 的發放就會是空的 —— 那不是我們要測的東西。
+    """
+    return Contract(
+        id=id, buy_account=f"5{id:04d}", trade_date=day, amount_usd=usd * USD,
+        client_code=code, fx_rate=fx, rate_coefficient="20", bonus_days=30,
+        bonus_day_of_month=bonus_day, **kw,
     )
 
 
 @pytest.fixture
 def filled(session):
-    """兩位客戶、三張合約、一期快照（產到 12/18 為止）。"""
+    """兩位客戶、12 月進場的三張合約，外加一張撐得起紅利列的舊合約。
+
+    紅利列的條件是「發放日離進場日至少一個月」，所以 12 月進場的那三張在 12 月
+    只會落在業績 3% 區；紅利與 3%/3 那兩欄要有數字，就得有一張更早進場的合約
+    （10/02 那張，12/14 發紅利、而且還在進場後三個月內所以扣得到 3%/3）。
+    """
     session.add_all([
         Client(code="BKS-AAA111", name="陳○明"),
         Client(code="BKS-BBB222", name="林○華"),
     ])
     session.add_all([
-        Contract(id=1, buy_account="50001", trade_date=date(2026, 12, 2),
-                 amount_usd=100_000 * USD, client_code="BKS-AAA111"),
-        Contract(id=2, buy_account="50002", trade_date=date(2026, 12, 9),
-                 amount_usd=60_000 * USD, client_code="BKS-BBB222"),
+        contract(1, date(2026, 12, 2), 100_000, "BKS-AAA111"),
+        contract(2, date(2026, 12, 9), 60_000, "BKS-BBB222"),
         # 沒有客戶編號 —— 排行要把它單獨列出來，不併進「其他」
-        Contract(id=3, buy_account="50003", trade_date=date(2026, 12, 16),
-                 amount_usd=40_000 * USD, client_code=None),
-    ])
-    session.add(WeeklyReport(id=1, period_start=date(2026, 12, 12),
-                             period_end=date(2026, 12, 18),
-                             rule_version="v1", generated_by="robert"))
-    session.add_all([
-        # 台幣 31,000 ÷ 31.0 = 1,000 美元
-        payout(1, date(2026, 12, 14), subtotal=31_000, fx="31.0", mt=120,
-               bonus=40_000, perf3=10_000, third=12_000, cost=7_000),
-        payout(2, date(2026, 12, 16), subtotal=62_000, fx="31.0", mt=80),
+        contract(3, date(2026, 12, 16), 40_000, None),
+        # 12 月的紅利列由它貢獻。進場在區間之前，所以不算 12 月的入金
+        contract(10, date(2026, 10, 2), 100_000, "BKS-AAA111", bonus_day=14),
     ])
     session.commit()
     return session
@@ -69,17 +68,11 @@ def with_outflow(filled):
     """
     filled.add_all([
         # 客戶出金：金額為負、狀態「出金」
-        Contract(id=4, buy_account="50004", trade_date=date(2026, 12, 20),
-                 amount_usd=-25_000 * USD, bonus_status="出金",
-                 client_code="BKS-AAA111"),
+        contract(4, date(2026, 12, 20), -25_000, "BKS-AAA111", bonus_status="出金"),
         # 狀態是「出金」但金額為正 —— 那是當初的進場列，算入金
-        Contract(id=5, buy_account="50005", trade_date=date(2026, 12, 21),
-                 amount_usd=15_000 * USD, bonus_status="出金",
-                 client_code="BKS-BBB222"),
+        contract(5, date(2026, 12, 21), 15_000, "BKS-BBB222", bonus_status="出金"),
         # 金額為負、狀態卻是「平倉」—— 兩邊都不算，只記次數
-        Contract(id=6, buy_account="50006", trade_date=date(2026, 12, 22),
-                 amount_usd=-8_000 * USD, bonus_status="平倉",
-                 client_code="BKS-BBB222"),
+        contract(6, date(2026, 12, 22), -8_000, "BKS-BBB222", bonus_status="平倉"),
     ])
     filled.commit()
     return filled
@@ -87,13 +80,13 @@ def with_outflow(filled):
 
 def test_出金是總表上標出金的負數列(with_outflow):
     total = stats.summary(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
-    assert total.outflow == 25_000 * USD      # 取絕對值，不是 -25,000
+    assert total.outflow == 25_000 * 31 * USD   # 取絕對值，不是 -25,000
 
 
 def test_狀態標出金但金額為正的列仍然是入金(with_outflow):
     """狀態欄講的是這張合約後來怎麼了，不是這一列記的是哪一種錢。"""
     total = stats.summary(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
-    assert total.inflow == (200_000 + 15_000) * USD
+    assert total.inflow == (200_000 + 15_000) * 31 * USD
     assert total.contracts == 4
 
 
@@ -102,7 +95,7 @@ def test_負數列不會被當成負的入金扣掉(with_outflow):
     而且畫面上看不出少了什麼。"""
     total = stats.summary(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
     # 215,000 而不是 215,000 - 25,000 - 8,000
-    assert total.inflow == 215_000 * USD
+    assert total.inflow == 215_000 * 31 * USD
 
 
 def test_負數但狀態不是出金的列兩邊都不算只記次數(with_outflow):
@@ -110,8 +103,8 @@ def test_負數但狀態不是出金的列兩邊都不算只記次數(with_outfl
     所以兩邊都不算，由畫面問得出來。"""
     total = stats.summary(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
     assert total.unclassified == 1
-    assert total.outflow == 25_000 * USD      # 那 8,000 沒有混進出金
-    assert total.inflow == 215_000 * USD      # 也沒有混進入金
+    assert total.outflow == 25_000 * 31 * USD  # 那 8,000 沒有混進出金
+    assert total.inflow == 215_000 * 31 * USD  # 也沒有混進入金
 
 
 def test_未分類的列在畫面上講出來(client, user, with_outflow):
@@ -128,72 +121,82 @@ def test_累積出金不是零(with_outflow):
     """
     growth = stats.cumulative(with_outflow, date(2026, 12, 1), date(2026, 12, 31),
                               stats.DAY)
-    assert growth[-1][2] == 25_000 * USD
-    assert growth[-1][1] == 215_000 * USD
-    assert growth[-1][1] - growth[-1][2] == 190_000 * USD
+    assert growth[-1][2] == 25_000 * 31 * USD
+    # 215,000 加上 10/02 那張墊在起點的舊合約
+    assert growth[-1][1] == (215_000 + 100_000) * 31 * USD
+    assert growth[-1][1] - growth[-1][2] == (190_000 + 100_000) * 31 * USD
 
 
 def test_排行的出金跟著算到那位客戶身上(with_outflow):
     rows = stats.ranking(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
     by_name = {r.name: r for r in rows}
-    assert by_name["陳○明"].outflow == 25_000 * USD
-    assert by_name["林○華"].outflow == 0      # 那 8,000 是平倉，不算出金
+    assert by_name["陳○明"].outflow == 25_000 * 31 * USD
+    assert by_name["林○華"].outflow == 0       # 那 8,000 是平倉，不算出金
 
 
-def test_台幣小計換回美元(filled):
+def test_發放的小計本來就是台幣不再換匯(filled):
+    """產生器算出來就是台幣，再除一次匯率會少 31 倍。"""
     total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
-    # 31,000 + 62,000 台幣 ÷ 31 = 3,000 美元，不是 93,000
-    assert total.payouts == 3_000 * USD
-    assert total.inflow == 200_000 * USD
+    # 62,000（紅利列）+ 88,350 + 53,010 + 35,340（三列業績3%）
+    assert total.payouts == 238_700 * USD
+    assert total.inflow == 200_000 * 31 * USD
     assert total.contracts == 3
-    # 快照的小計不進 outflow：那一格是客戶出金，兩種是不同的錢
+    # 發放的小計不進 outflow：那一格是客戶出金，兩種是不同的錢
     assert total.outflow == 0
 
 
-def test_MT扣帳不換匯(filled):
-    """mt_debit 本來就是美元，再除一次匯率會少 31 倍。"""
+def test_MT扣帳乘回台幣(filled):
+    """mt_debit 是美元、而且不乘匯率（weekly.TWD_FIELDS 不含它）。
+
+    統計頁一律台幣，所以這裡要乘回去 —— 不乘的話同一張圖裡台幣長條配美元線，
+    差 31 倍，看圖的人不會發現自己在比兩種錢。
+    """
     total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
-    assert total.mt_debit == 200 * USD
+    # 20 × 30 × 100,000 / 20,000 = 3,000 美元 × 31
+    assert total.mt_debit == 3_000 * 31 * USD
 
 
-def test_出金組成四個分量都換成美元(filled):
+def test_出金組成四個分量都是台幣(filled):
     total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
-    # 40,000 / 10,000 / 12,000 / 7,000 台幣 ÷ 31
+    # 紅利 93,000；業績3% 93,000+55,800+37,200；3%/3 31,000；進場耗損 4,650+2,790+1,860
     assert total.parts == [
-        pytest.approx(40_000 / 31 * USD, rel=1e-6),
-        pytest.approx(10_000 / 31 * USD, rel=1e-6),
-        pytest.approx(12_000 / 31 * USD, rel=1e-6),
-        pytest.approx(7_000 / 31 * USD, rel=1e-6),
+        93_000 * USD, 186_000 * USD, 31_000 * USD, 9_300 * USD,
     ]
 
 
 def test_匯率解不出來的列不算成零(filled):
-    """人工標記的匯率（HKD7.83651）換不回來，要算成「沒算進來」而不是 0 元出金。"""
-    filled.add(payout(1, date(2026, 12, 17), subtotal=50_000, fx="HKD7.83651"))
+    """人工標記的匯率（HKD7.83651）算不出台幣，要算成「沒算進來」而不是 0。
+
+    產生器會把它擋下來（weekly.generate 的 blocked），這裡要數到它 —— 不數的話
+    那筆錢就這樣消失，而畫面上看不出少了什麼。
+    """
+    filled.add(contract(11, date(2026, 10, 3), 50_000, "BKS-BBB222",
+                        bonus_day=15, fx="HKD7.83651"))
     filled.commit()
     total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
     assert total.unconvertible == 1
-    assert total.payouts == 3_000 * USD      # 那一列沒有被當成 0 加進來
+    assert total.payouts == 238_700 * USD    # 那一列沒有被當成 0 加進來
 
 
-def test_餘額畫到期間最後一天不被週表截斷(filled):
-    """出金改讀總表之後，週表產到哪一天跟餘額算不算得出來沒有關係了。
+def test_餘額畫到期間最後一天(filled):
+    """沒有「截斷到週表產到哪一天」這回事了（2026-12-31 拔掉快照）。
 
-    這條規矩 2026-12-31 反過來：原本停在 covered_through 是因為出金來自快照，
-    停住才不會把未知畫成 0；現在停住反而會砍掉算得出來的那一段。
+    原本停在 covered_through 是因為出金來自快照，停住才不會把未知畫成 0；
+    出金改讀總表、發放改即時算之後，停住反而會砍掉算得出來的那一段。
     """
     rows = stats.series(filled, date(2026, 12, 1), date(2026, 12, 31), stats.DAY)
     balance, opening = stats.balance_series(filled, date(2026, 12, 1), date(2026, 12, 31), rows)
-    assert stats.covered_through(filled) == date(2026, 12, 18)
     assert balance[-1][0].end == date(2026, 12, 31)
-    assert opening == 0                      # 12/01 之前沒有任何資料
-    # 三張合約進場、沒有任何出金列
-    assert balance[-1][1] == 200_000 * USD
+    # 12/01 之前只有 10/02 那張舊合約
+    assert opening == 100_000 * 31 * USD
+    # 加上 12 月三張合約進場、沒有任何出金列
+    assert balance[-1][1] == (100_000 + 200_000) * 31 * USD
 
 
 def test_期初是區間之前累積下來的(filled):
-    """區間從 12/10 開始時，12/02 與 12/09 那兩張合約的錢要算在期初，不是憑空消失。"""
-    assert stats.opening_balance(filled, date(2026, 12, 10)) == 160_000 * USD
+    """區間從 12/10 開始時，12/02 與 12/09（與 10/02 那張舊的）要算在期初，
+    不是憑空消失。"""
+    assert stats.opening_balance(filled, date(2026, 12, 10)) == 260_000 * 31 * USD
 
 
 def test_各桶加總等於總計(filled):
@@ -210,23 +213,22 @@ def test_各桶加總等於總計(filled):
 def test_排行把未關聯單獨列出來(filled):
     rows = stats.ranking(filled, date(2026, 12, 1), date(2026, 12, 31))
     assert [r.name for r in rows] == ["陳○明", "林○華", "未關聯"]
-    assert rows[0].inflow == 100_000 * USD
+    assert rows[0].inflow == 100_000 * 31 * USD
     assert rows[0].outflow == 0               # 這份 fixture 沒有出金列
-    assert rows[-1].inflow == 40_000 * USD
+    assert rows[-1].inflow == 40_000 * 31 * USD
 
 
 def test_排行前十之外併成其他(session):
     session.add_all([Client(code=f"BKS-{i:06d}", name=f"客戶{i}") for i in range(12)])
     session.add_all([
-        Contract(id=i + 1, buy_account=f"6{i:04d}", trade_date=date(2026, 12, 3),
-                 amount_usd=(12 - i) * USD, client_code=f"BKS-{i:06d}")
+        contract(i + 1, date(2026, 12, 3), 12 - i, f"BKS-{i:06d}")
         for i in range(12)
     ])
     session.commit()
     rows = stats.ranking(session, date(2026, 12, 1), date(2026, 12, 31))
     assert len(rows) == 11
     assert rows[-1].name == "其他 2 位"
-    assert rows[-1].inflow == (2 + 1) * USD   # 最小的兩位
+    assert rows[-1].inflow == (2 + 1) * 31 * USD   # 最小的兩位
 
 
 @pytest.mark.parametrize("days, grain", [(31, stats.DAY), (120, stats.WEEK), (500, stats.MONTH)])
@@ -258,11 +260,11 @@ def test_累積從區間之前接著算(filled):
     """12/10 起算時，12/02 與 12/09 那兩張合約要墊在起點 —— 不然曲線從 0 重新長，
     畫的就不是累積而是當期淨額。"""
     growth = stats.cumulative(filled, date(2026, 12, 10), date(2026, 12, 31), stats.DAY)
-    assert growth[0][1] >= 160_000 * USD
+    assert growth[0][1] >= 260_000 * 31 * USD
 
 
-def test_累積畫到期間最後一天不被週表截斷(filled):
-    """與 balance_series 同一條規矩（2026-12-31 反轉）。"""
+def test_累積畫到期間最後一天(filled):
+    """與 balance_series 同一條規矩。"""
     growth = stats.cumulative(filled, date(2026, 12, 1), date(2026, 12, 31), stats.DAY)
     assert growth[-1][0].end == date(2026, 12, 31)
 
@@ -271,9 +273,10 @@ def test_累積畫到期間最後一天不被週表截斷(filled):
 def test_發放排行按選到的那一欄排序(filled):
     """紅利與業績3% 的排名可能不同 —— 排序要跟著下拉選的那一欄走。"""
     rows = stats.payout_ranking(filled, date(2026, 12, 1), date(2026, 12, 31), "bonus")
-    # 只有合約 1 那一列有紅利（台幣 40,000 ÷ 31）；合約 2 那列沒填，是 0 不是消失
+    # 只有 10/02 那張舊合約落在紅利區（台幣 93,000）；其餘是業績列，紅利欄是
+    # 0 不是消失 —— 那位客戶這一期確實沒領到紅利
     assert rows[0].name == "陳○明"
-    assert rows[0].amount == round(40_000 * USD / 31)   # 換匯四捨五入，不是無條件捨去
+    assert rows[0].amount == 93_000 * USD
     assert [r.amount for r in rows] == sorted((r.amount for r in rows), reverse=True)
 
 
@@ -303,17 +306,17 @@ def test_沒登入看不到統計頁(client):
     assert res.status_code in (302, 303)
 
 
-def test_統計頁七張卡都畫出來(client, user, filled):
+def test_統計頁八張卡都畫出來(client, user, filled):
     login(client)
     res = client.get("/stats")
     assert res.status_code == 200
     body = res.text
     for title in ("期間總計", "期間流量與剩餘金額", "出金組成", "月度入出金對比",
-                  "客戶排行", "累積成長", "客戶發放排行"):
+                  "客戶排行", "累積成長", "客戶發放排行", "明細總表"):
         assert title in body
-    # 六張圖 + 每張卡一組日期欄位
+    # 六張圖 + 每張卡一組日期欄位（期間總計與明細總表沒有圖）
     assert body.count("<svg") == 6
-    assert body.count('class="rangepick"') == 7
+    assert body.count('class="rangepick"') == 8
 
 
 def test_每張卡各帶各的期間(client, user, filled):
@@ -343,20 +346,14 @@ def test_起訖日反了會講出來(client, user, filled):
     assert "<svg" not in res.text
 
 
-def test_未涵蓋的那一段標成未知(client, user, filled):
-    """12/18 之後還沒產週表 —— 畫面要講出來，不能讓人以為那幾天沒發錢。"""
-    login(client)
-    res = client.get("/stats/panel/flows?from=2026-12-01&to=2026-12-31")
-    assert "尚未產生週表" in res.text
-    assert "12/19 起尚未產生週表" in res.text
-
-
 def test_匯率換不回來的列在畫面上講出來(client, user, filled):
-    filled.add(payout(1, date(2026, 12, 17), subtotal=50_000, fx="HKD7.83651"))
+    filled.add(contract(11, date(2026, 10, 3), 50_000, "BKS-BBB222",
+                        bonus_day=15, fx="HKD7.83651"))
     filled.commit()
     login(client)
     res = client.get("/stats/panel/kpi?from=2026-12-01&to=2026-12-31")
-    assert "1 列週表的匯率換不回美元" in res.text
+    assert "1 列算不出那一期的發放" in res.text
+    assert "HKD7.83651" in res.text
 
 
 def test_沒有資料也畫得出來(client, user):
@@ -373,8 +370,8 @@ def test_累積成長預設吃全部資料(client, user, filled):
     res = client.get("/stats")
     body = res.text
     assert "累積成長" in body
-    # 第一張合約是 12/02，不是其他卡的 12/01
-    assert 'id="growth-from" class="from" value="2026-12-02"' in body
+    # 第一張合約是 10/02（撐紅利列的那張），不是其他卡的 12/01
+    assert 'id="growth-from" class="from" value="2026-10-02"' in body
 
 
 def test_首頁就是統計頁(client, user):
@@ -391,17 +388,17 @@ def test_金額不是美元的列不算成零入金(filled):
     filled.commit()
     total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
     assert total.unpriced == 1
-    assert total.inflow == 200_000 * USD   # 沒有被當成 0 混進來
-    assert total.contracts == 3            # 算不出錢的列不進「N 張合約進場」
+    assert total.inflow == 200_000 * 31 * USD  # 沒有被當成 0 混進來
+    assert total.contracts == 3                # 算不出錢的列不進「N 張合約進場」
 
 
 def test_人工指定的美元金額會被算進入金(filled):
     filled.add(Contract(id=4, buy_account="50004", trade_date=date(2026, 12, 17),
-                        amount_usd=None, amount_raw="HK30",
+                        amount_usd=None, amount_raw="HK30", fx_rate=FX,
                         override_amount_usd=30_000 * USD))
     filled.commit()
     total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
-    assert total.inflow == 230_000 * USD
+    assert total.inflow == 230_000 * 31 * USD
     assert total.unpriced == 0
     assert total.contracts == 4
 
@@ -412,7 +409,7 @@ def test_人工指定蓋過檔案裡的金額(filled):
     contract.override_amount_usd = 1_000 * USD
     filled.commit()
     total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
-    assert total.inflow == 101_000 * USD   # 100,000 那列換成 1,000
+    assert total.inflow == 101_000 * 31 * USD   # 100,000 那列換成 1,000
 
 
 def test_排行用的也是人工指定後的金額(filled):
@@ -420,7 +417,8 @@ def test_排行用的也是人工指定後的金額(filled):
     contract.override_amount_usd = 1_000 * USD
     filled.commit()
     rows = stats.ranking(filled, date(2026, 12, 1), date(2026, 12, 31))
-    assert {r.code: r.inflow for r in rows}["BKS-AAA111"] == 1_000 * USD
+    # 10/02 那張舊合約不在這個區間裡，所以只剩被改成 1,000 的合約 1
+    assert {r.code: r.inflow for r in rows}["BKS-AAA111"] == 1_000 * 31 * USD
 
 
 def test_沒定價的列在畫面上講出來(client, user, filled):
@@ -458,3 +456,55 @@ def test_左上角的站名連回首頁(client, user, filled):
     login(client)
     body = client.get("/contracts").text
     assert '<a class="brand" href="/">' in body
+
+
+# ── 明細總表 ───────────────────────────────────────────────────────────────
+# 它把上面每一張圖的數字攤在同一張表上，所以最容易錯的是「對不起來」：合計跟
+# 各列相加差一塊、或是週表還沒產到的那幾期被印成 0 而不是未知。
+
+
+def test_明細總表的合計等於各列相加(client, user, filled):
+    """合計列是整段期間的總和 —— 跟期間總計那四格問的是同一批數字。"""
+    login(client)
+    body = client.get("/stats/panel/sheet?from=2026-12-01&to=2026-12-31&show=month").text
+    assert "合計" in body
+    # 12 月三張合約 100K + 60K + 40K，台幣（×31）
+    assert charts.money(200_000 * 31 * USD) in body
+
+
+def test_流量圖可以自己換粒度(client, user, filled):
+    """一個月只有幾天有交易，自動粒度給的是日 —— 31 個格子裡 24 個是空的，
+    看起來像圖壞了。明細總表早就有這個下拉，流量圖也要有。"""
+    login(client)
+    span = "from=2026-12-01&to=2026-12-31"
+    day = client.get(f"/stats/panel/flows?{span}&show=day").text
+    week = client.get(f"/stats/panel/flows?{span}&show=week").text
+    assert "12/15–12/21" in week
+    assert "12/15–12/21" not in day
+
+
+def test_明細總表換粒度就換一組列(client, user, filled):
+    login(client)
+    span = "from=2026-12-01&to=2026-12-31"
+    month = client.get(f"/stats/panel/sheet?{span}&show=month").text
+    week = client.get(f"/stats/panel/sheet?{span}&show=week").text
+    assert "12 月" in month
+    assert "12/15–12/21" in week
+    assert month != week
+
+
+def test_明細總表預設整年按月(client, user, filled):
+    """沒帶參數時看整年、一列一個月 —— 跟月度對比那張圖對得起來。"""
+    login(client)
+    body = client.get("/stats").text
+    assert 'value="2026-01-01"' in body and 'value="2026-12-31"' in body
+    assert 'value="month" selected' in body
+
+
+def test_明細總表的剩餘金額不是加總出來的(client, user, filled):
+    """剩餘是走勢的終點，不是每一列相加 —— 加總會變成三倍。"""
+    login(client)
+    body = client.get("/stats/panel/sheet?from=2026-12-01&to=2026-12-31&show=month").text
+    # 12 月只有一列，所以那一列的剩餘與合計列的剩餘是同一個數字（期初 10/02
+    # 那張 100K 加上 12 月的 200K）
+    assert body.count(charts.money((100_000 + 200_000) * 31 * USD)) >= 2

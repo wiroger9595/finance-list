@@ -26,7 +26,7 @@ from app.audit import record_action
 from app.auth import DbSession, require_perm
 from app.exporting import Section, sections_to_csv, sections_to_xlsx, to_csv, to_xlsx
 from app.money import format_usd
-from app.models import Contract, User, WeeklyPayout, utcnow
+from app.models import Contract, User, utcnow
 from app.table_filters import FilterField, apply_filters, filter_rows, parse_values
 from app.web import flash, render
 
@@ -44,8 +44,8 @@ EXPORT_LIMIT = 50_000
 # 哪幾欄要印是全站共用的設定，由 /settings/columns 決定。
 
 
-# 匯出狀態。兩頁都有，但各自解析到自己那張表的 export_file_name ——
-# 週表的 models 是 (WeeklyPayout, Contract)，先找到的是 WeeklyPayout 的那一欄。
+# 匯出狀態。兩頁都有，但問法不同 —— 總表問 (合約, 金額欄)，週表問
+# (合約, 發放日, 金額欄)，因為發放現算、沒有自己的主鍵（見 models.ExportLine）。
 EXPORTED_YES, EXPORTED_NO = "yes", "no"
 
 # 匯出狀態。條件自己組（kind="custom"）：「出過沒」要看 export_line，而且要
@@ -292,28 +292,24 @@ def _chosen_period(session, raw) -> tuple[date, date]:
     # 迄日早於起日等於沒填 —— 擋住會讓人卡在改日期的中途改不動
     if end is not None and end >= start:
         return start, end
-    # 只給起日時，產生過的那一期用它自己的迄日（可能不是七天），其餘補成一期
-    existing = weekly_reports.latest(session, start)
-    return start, existing.period_end if existing else start + timedelta(days=6)
+    # 只給起日時補成一期（週六到週五）
+    return start, start + timedelta(days=6)
 
 
 @dataclass(frozen=True)
-class _Estimate:
-    """從總表現算出來的一列，還沒存成快照。
+class _PayoutRow:
+    """從總表現算出來的一列發放。
 
-    欄位名刻意跟 WeeklyPayout 一模一樣 —— 模板、篩選、合計都不必分辨自己手上
-    拿到的是哪一種列。
-
-    id 是 None：試算的列從來沒被匯出過，所以 exported_map.get(None) 回「尚未
-    匯出」正好是對的答案，不是碰巧。
+    **id 放的是合約 id。** 2026-12-31 拔掉快照之後發放不落地、沒有自己的主鍵，
+    所以「這筆出過沒」改問 (合約, 發放日, 金額欄)，見 models.ExportLine。
+    畫面與匯出拿到的 id 就是 export_line.source_id 要寫進去的那一個。
     """
 
-    id: None
+    id: int
     contract: Contract
     section: str
     payout_date: date
-    # 這一列屬於哪一期。CRM 的 note 欄會用到，而且快照上本來就有這兩欄 ——
-    # 少了它們，試算的列在下游會長得跟快照的列不一樣
+    # 這一列屬於哪一期。CRM 的 note 欄會用到
     period_start: date
     period_end: date
     bonus: int | None
@@ -324,17 +320,14 @@ class _Estimate:
     mt_debit: int | None
     used_fx_rate: str | None
     used_rate_coefficient: str | None
-    report_id: None = None
 
 
-def _estimate_rows(session, period_start: date, period_end: date) -> list[_Estimate]:
-    """這一段還沒產生快照時，直接從 contract 算出來給人看。
+def _payout_rows(session, period_start: date, period_end: date) -> list[_PayoutRow]:
+    """這一段要發的錢，從 contract 算出來。
 
-    走的是 /periods/generate 預覽用的同一支產生器（weekly.generate），所以
-    畫面上看到的就是按下「產生週表…」會寫進去的那些數字。
-
-    **不寫任何東西。** 要定案得走 /periods/generate 的 POST —— 這裡自動存檔
-    的話，光是開個頁面就會產生一份快照，而快照是「已發放的錢」的憑據。
+    **不寫任何東西。** 2026-12-31 之前這裡算的是「還沒產生快照時的試算」，按下
+    匯出才會定案寫進 weekly_payout；現在沒有快照了，每次開頁就是重算一遍，
+    畫面上的數字永遠是當下的總表算出來的。
     """
     report = weekly.generate(
         weekly_reports.source_rows(session),
@@ -349,15 +342,15 @@ def _estimate_rows(session, period_start: date, period_end: date) -> list[_Estim
             select(Contract).where(Contract.id.in_({line.key for line in report.lines}))
         )
     }
-    # 排序跟 _weekly_query 的 order_by 對齊 —— 同一個畫面換個狀態就重排，
-    # 看的人會以為資料變了。兩段 sort 靠 Python 的穩定排序疊出
-    # (區塊, 發放日, 進場日 desc)
+    # 紅利區在上、業績3% 區在下，照 Eda 的週報表排（她那張表就是兩區，各有
+    # 各的小計）。不分區的話業績列會依日期浮到最前面，夾在紅利列中間看起來
+    # 像跑錯地方。兩段 sort 靠 Python 的穩定排序疊出 (區塊, 發放日, 進場日 desc)
     report.lines.sort(key=lambda line: contracts[line.key].trade_date
                       if line.key in contracts else date.min, reverse=True)
     report.lines.sort(key=lambda line: (line.section == weekly.PERF3, line.payout_date))
     return [
-        _Estimate(
-            id=None,
+        _PayoutRow(
+            id=line.key,
             contract=contracts[line.key],
             period_start=period_start,
             period_end=period_end,
@@ -377,42 +370,43 @@ def _estimate_rows(session, period_start: date, period_end: date) -> list[_Estim
     ]
 
 
-def _weekly_query(raw, period_start: date, period_end: date, amount_field: str):
-    """發放日落在起訖之間的快照列，加上篩選列的條件。
+def _weekly_rows(session, raw, period_start: date, period_end: date,
+                 amount_field: str):
+    """這一段要發的錢，套上篩選列的條件。回（列, 錯誤）。
 
-    按發放日而不是按快照的 period_start 篩：篩選列第一個那組日期問的是「這段
-    期間要發哪些錢」，而一段期間可能橫跨好幾份快照（補算舊的那幾期就是這樣）。
-    照 period_start 比對的話，選 12/01～12/31 會因為沒有一份快照剛好從 12/01
-    開始而整張表空白 —— 日期選得到卻篩不出東西，比選不到更難理解。
+    按發放日而不是按期別篩：篩選列第一個那組日期問的是「這段期間要發哪些錢」，
+    而產生器本來就只吐發放日落在起訖之間的列。
+
+    2026-12-31 之前這裡是一句 SQL（查 weekly_payout）。快照拔掉之後發放改成
+    現算，所以篩選、排序、分頁都在記憶體裡做 —— 一期幾百列，撈回來加總的成本
+    遠低於「畫面上的數字跟總表差一個版本」。
 
     列表、匯出與即時篩選共用同一份條件，不會有「畫面跟匯出對不起來」。
     """
     values, errors = parse_values(WEEKLY_FILTERS, raw)
-    stmt = (
-        select(WeeklyPayout)
-        .join(Contract, WeeklyPayout.contract_id == Contract.id)
-        # 一次把合約撈進來：快照上只有金額，看不出是誰的
-        .options(joinedload(WeeklyPayout.contract))
-        # 一律按發放日切，業績列也一樣 —— 它那個日期是「進場滿 7 天」那一天，
-        # 本來就落在本期內。這裡一度為業績列開過特例（當時它放的是入金日），
-        # 連同那個決定一起收回了，見 weekly._perf3_line。
-        .where(WeeklyPayout.payout_date.between(period_start, period_end))
-    )
-    stmt = apply_filters(stmt, WEEKLY_FILTERS, values, (WeeklyPayout, Contract))
-    stmt = _apply_exported(
-        stmt, values, WeeklyPayout.id,
-        source_kind=exports.WEEKLY, amount_field=amount_field,
-    )
-    # 紅利區在上、業績3% 區在下，照 Eda 的週報表排（她那張表就是兩區，各有
-    # 各的小計）。不分區的話業績列會依日期浮到最前面 —— 它的日期是入金日、
-    # 落在本期之前，夾在紅利列中間看起來就像跑錯地方。
-    order = stmt.order_by(
-        case((WeeklyPayout.section == weekly.PERF3, 1), else_=0),
-        WeeklyPayout.payout_date,
-        Contract.trade_date.desc(),
-    )
-    return order, errors
+    rows = filter_rows(_payout_rows(session, period_start, period_end),
+                       WEEKLY_FILTERS, values)
+    rows = _apply_exported_rows(session, rows, values, amount_field=amount_field)
+    return rows, errors
 
+
+def _apply_exported_rows(session, rows, values, *, amount_field: str):
+    """「只看尚未匯出 / 只看已匯出」。
+
+    與 _apply_exported（總表那條 SQL 路）同一條規矩，只是對象是記憶體裡的列：
+    「出過沒」問的是 (合約, 發放日, 金額欄)，而且作廢的那幾份不算。
+    """
+    choice = values.get("exported")
+    if choice not in (EXPORTED_YES, EXPORTED_NO):
+        return rows
+    seen = exports.exported_weekly(
+        session, source_ids=[row.id for row in rows], amount_field=amount_field
+    )
+    done = [row for row in rows if (row.id, row.payout_date) in seen]
+    if choice == EXPORTED_YES:
+        return done
+    marked = {id(row) for row in done}
+    return [row for row in rows if id(row) not in marked]
 
 
 def _contracts_query(raw):
@@ -726,50 +720,26 @@ class _Summary:
     錢」，對帳的人會拿它去比 Eda 的合計，然後以為系統少算了錢 —— 而少掉的其實
     在第二頁。所以合計一律另外問一次全部符合條件的列，跟頁碼無關。
 
-    快照清單同理：表頭寫的是「這一段的數字出自哪幾份快照」，只收這一頁的
-    report_id 的話，跨兩份快照的期間在第一頁會少講一份。
     """
 
     bonus_rows: int
     perf3_rows: int
     bonus: int
     perf3: int
-    report_ids: set
 
     @property
     def rows(self) -> int:
         return self.bonus_rows + self.perf3_rows
 
 
-def _weekly_summary(session, stmt) -> _Summary:
-    """整段的合計，用一次聚合查出來 —— 不把幾百列撈進記憶體只為了加總。"""
-    sub = stmt.order_by(None).subquery()
-    counted = {
-        section: (count, total)
-        for section, count, total in session.execute(
-            select(sub.c.section, func.count(),
-                   func.coalesce(func.sum(sub.c.subtotal), 0))
-            .group_by(sub.c.section)
-        )
-    }
-    bonus_rows, bonus = counted.get(weekly.BONUS, (0, 0))
-    perf3_rows, perf3 = counted.get(weekly.PERF3, (0, 0))
-    return _Summary(
-        bonus_rows=bonus_rows, perf3_rows=perf3_rows, bonus=bonus, perf3=perf3,
-        report_ids=set(session.scalars(select(sub.c.report_id).distinct())),
-    )
-
-
 def _rows_summary(rows) -> _Summary:
-    """試算那條路的合計 —— 列本來就都在記憶體裡，直接加。"""
+    """整段的合計。列本來就都在記憶體裡（發放是現算的），直接加。"""
     bonus_rows = [r for r in rows if r.section == weekly.BONUS]
     perf3_rows = [r for r in rows if r.section == weekly.PERF3]
     return _Summary(
         bonus_rows=len(bonus_rows), perf3_rows=len(perf3_rows),
         bonus=sum(r.subtotal or 0 for r in bonus_rows),
         perf3=sum(r.subtotal or 0 for r in perf3_rows),
-        # 試算的列還沒有快照，report_id 一律是 None
-        report_ids=set(),
     )
 
 
@@ -827,37 +797,21 @@ def _weekly_columns(session) -> dict:
     }
 
 
-def _section_totals(session, stmt, columns: dict, estimated_rows) -> dict:
-    """紅利區與業績區各自的合計，兩區一次問完。
-
-    estimated_rows 不是 None 代表這一段還沒有快照，畫面上是試算的結果 ——
-    那些列沒進資料庫，只能在記憶體裡加。
-    """
+def _section_totals(columns: dict, rows) -> dict:
+    """紅利區與業績區各自的合計，兩區一次問完。"""
     fields = sorted(set(columns["bonus_total_fields"]) | set(columns["perf3_total_fields"]))
-    totals = (_rows_totals(estimated_rows, fields) if estimated_rows is not None
-              else _weekly_totals(session, stmt, fields))
+    totals = _rows_totals(rows, fields)
     return {
         "bonus_totals": totals.get(weekly.BONUS, {}),
         "perf3_totals": totals.get(weekly.PERF3, {}),
     }
 
 
-def _weekly_totals(session, stmt, fields: list[str]) -> dict[str, dict]:
-    """兩區各欄的合計，用一次聚合查出來 —— 跟頁碼無關，問的是整段。
-
-    與 _weekly_summary 同一個理由：畫面上這一頁加一加不是這一期要發的錢。
-    """
-    if not fields:
-        return {}
-    sub = stmt.order_by(None).subquery()
-    rows = session.execute(
-        select(sub.c.section, *[func.sum(sub.c[f]) for f in fields]).group_by(sub.c.section)
-    )
-    return {row[0]: dict(zip(fields, row[1:])) for row in rows}
-
-
 def _rows_totals(rows, fields: list[str]) -> dict[str, dict]:
-    """試算那條路的合計 —— 列本來就都在記憶體裡，直接加。
+    """兩區各欄的合計。問的是整段不是這一頁 —— 畫面上這一頁加一加不是這一期
+    要發的錢。
+
+    發放是現算的，列本來就都在記憶體裡，直接加。
 
     一欄都沒有值時留 None，不是 0：畫面印「—」，0 看起來像真的算出來是零。
     """
@@ -882,37 +836,16 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
     amount_field = _chosen_amount_field(request.query_params)
     shown = _chosen_section(request.query_params)
     chosen, chosen_end = _chosen_period(session, request.query_params)
-    stmt, errors = _weekly_query(request.query_params, chosen, chosen_end, amount_field)
+    all_rows, errors = _weekly_rows(
+        session, request.query_params, chosen, chosen_end, amount_field
+    )
     # 合計問的是整段、兩區都算，所以用還沒套「顯示」的那一份
-    summary = _weekly_summary(session, stmt)
+    summary = _rows_summary(all_rows)
 
-    # 「顯示」只管畫面（匯出仍含兩區，見 SECTION_VIEWS），但分頁在 SQL 層切，
-    # 它就得一起進條件 —— 撈完一頁才挑一區的話，選「只看紅利」會翻到整頁空白
-    page_stmt = stmt.where(WeeklyPayout.section == shown) if shown else stmt
-
-    # 這一段還沒產生過快照 → 直接從 contract 算出來給人看。
-    #
-    # 不這麼做的話，沒按過「產生週表…」的期間一律是空白 —— 而總表裡明明就
-    # 有那些合約。快照要保護的是「已經發出去的錢不跟著總表變動」，不是「還沒
-    # 算過的期間不准看」。
-    estimated = summary.rows == 0
-    if estimated:
-        values, _ = parse_values(WEEKLY_FILTERS, request.query_params)
-        all_rows = filter_rows(_estimate_rows(session, chosen, chosen_end),
-                               WEEKLY_FILTERS, values)
-        summary = _rows_summary(all_rows)
-        shown_rows = [r for r in all_rows if shown in ("", r.section)]
-        paging = _paging(request, len(shown_rows))
-        rows = shown_rows[paging["offset"]:paging["offset"] + paging["per_page"]]
-    else:
-        paging = _paging(request, _total_rows(session, page_stmt))
-        rows = session.scalars(
-            page_stmt.offset(paging["offset"]).limit(paging["per_page"])
-        ).all()
-
-    # 這段期間的列可能來自好幾份快照（補算舊期間時就會）。表頭要講出是哪幾份、
-    # 誰產生的，否則看到的數字出處不明
-    reports = weekly_reports.by_ids(session, summary.report_ids)
+    # 「顯示」只管畫面，匯出仍含兩區（見 SECTION_VIEWS）
+    shown_rows = [r for r in all_rows if shown in ("", r.section)]
+    paging = _paging(request, len(shown_rows))
+    rows = shown_rows[paging["offset"]:paging["offset"] + paging["per_page"]]
     columns = _weekly_columns(session)
     return render(
         request,
@@ -940,21 +873,16 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
             "default_amount_field": crm.DEFAULT_AMOUNT_FIELD,
             "twd_fields": crm.TWD_FIELDS,
             # 「出過沒」是針對目前選的金額欄問的，換一個金額欄答案就不一樣
-            "exported_map": exports.exported_lookup(
-                session, source_kind=exports.WEEKLY,
-                source_ids=[r.id for r in rows], amount_field=amount_field,
+            # 「出過沒」是針對目前選的金額欄問的，換一個金額欄答案就不一樣
+            "exported_map": exports.exported_weekly(
+                session, source_ids=[r.id for r in rows], amount_field=amount_field,
             ),
-            # 這些數字是現算的、還沒定案 —— 畫面要標出來，而且不給匯出
-            "estimated": estimated,
             "weekly_period": chosen,
             "weekly_period_end": chosen_end,
-            "weekly_reports": reports,
             **_sections(rows, shown, summary),
             **columns,
-            # 合計與列數一樣問整段，不是這一頁。試算那條路沒有 SQL 可以聚合，
-            # 列本來就都在記憶體裡，直接加
-            **_section_totals(session, stmt, columns,
-                              all_rows if estimated else None),
+            # 合計與列數一樣問整段，不是這一頁
+            **_section_totals(columns, all_rows),
         },
     )
 
@@ -978,52 +906,12 @@ def _today() -> date:
     return period_rules.today()
 
 
-def _finalise(session, period_start: date, period_end: date, *, actor: str,
-              recompute: bool = False):
-    """這一期還沒定案就定案它。已經有快照就原封不動回來。
-
-    匯出與定案合併成一個動作（使用者決定，2026-12-29）—— 原本「先產生、再匯出」
-    是兩顆按鈕做一件事。**已有的快照預設絕不覆寫**：那是已經發出去的錢，重算
-    會把它洗掉，而錢可能已經上傳 CRM 了。
-
-    recompute=True 才覆寫，而且只來自確認頁上那個要人親手勾的框 —— Eda 寄了
-    更正版之後，這一期才有辦法刷新。覆寫是更新同一批 WeeklyPayout（見
-    weekly_reports.save），但會留下第二份 WeeklyReport：誰在什麼時候重算的，
-    之後對帳要查得到。
-    """
-    existing = weekly_reports.latest(session, period_start)
-    if existing is not None and not recompute:
-        return existing
-    report = weekly.generate(
-        weekly_reports.source_rows(session),
-        period_start=period_start, period_end=period_end,
-    )
-    if not report.lines:
-        return None
-    collision = weekly_reports.collisions(
-        session, period_start=period_start, period_end=period_end
-    )
-    record = weekly_reports.save(session, report, actor=actor, collision=collision)
-    record_action(
-        session,
-        actor=actor,
-        action="weekly.generate",
-        object_type="weekly_report",
-        object_id=f"{period_start}~{period_end}",
-        detail={"rule_version": report.rule_version, "lines": len(report.lines),
-                "blocked": len(report.blocked), "via": "export",
-                "recomputed": bool(recompute)},
-    )
-    return record
-
-
-def _prepare(request: Request, session, *, format: str, amount_field: str,
-             finalise: str | None = None, recompute: bool = False):
+def _prepare(request: Request, session, *, format: str, amount_field: str):
     """查資料、組出 CRM 列、驗證。預覽與實際下載共用同一份，不會對不起來。
 
-    純讀取，不寫任何東西 —— 寫 export_record 與蓋章只發生在使用者按下確認
-    之後。按了匯出又在存檔視窗按取消是最容易發生的事，而瀏覽器不會告訴我們，
-    所以那一刻不能留下「已匯出」的痕跡。
+    純讀取，不寫任何東西 —— 寫 export_record 與記錄匯出的列只發生在使用者按下
+    確認之後。按了匯出又在存檔視窗按取消是最容易發生的事，而瀏覽器不會告訴
+    我們，所以那一刻不能留下「已匯出」的痕跡。
     """
     if format not in _MEDIA_TYPES:
         flash(request, f"不支援的匯出格式「{format}」。", "error")
@@ -1033,38 +921,17 @@ def _prepare(request: Request, session, *, format: str, amount_field: str,
         raise _Rejected
 
     chosen, chosen_end = _chosen_period(session, request.query_params)
-    stmt, _ = _weekly_query(request.query_params, chosen, chosen_end, amount_field)
-    rows = session.scalars(stmt.limit(EXPORT_LIMIT)).all()
-    if rows and finalise and recompute:
-        # 勾了「用最新的總表重算」才會走到這裡：覆寫快照，然後重撈 ——
-        # 要匯出的是重算後的數字
-        _finalise(session, chosen, chosen_end, actor=finalise, recompute=True)
-        session.flush()
-        rows = session.scalars(
-            _weekly_query(request.query_params, chosen, chosen_end, amount_field)[0]
-            .limit(EXPORT_LIMIT)
-        ).all()
-    if not rows:
-        if finalise and _finalise(session, chosen, chosen_end, actor=finalise):
-            # 按下確認那一刻才定案，然後重撈 —— 要匯出的是剛寫進去的那份快照
-            session.flush()
-            rows = session.scalars(
-                _weekly_query(request.query_params, chosen, chosen_end, amount_field)[0]
-                .limit(EXPORT_LIMIT)
-            ).all()
-        elif finalise is None:
-            # 預覽：這一期還沒定案，拿試算的列給人看。**不寫任何東西** ——
-            # 確認頁看到的筆數與金額，就是按下確認之後會定案並匯出的那一批。
-            values, _ = parse_values(WEEKLY_FILTERS, request.query_params)
-            rows = filter_rows(_estimate_rows(session, chosen, chosen_end),
-                               WEEKLY_FILTERS, values)[:EXPORT_LIMIT]
+    rows, _ = _weekly_rows(
+        session, request.query_params, chosen, chosen_end, amount_field
+    )
+    rows = rows[:EXPORT_LIMIT]
 
     # 「顯示」選了哪一區，就只出哪一區（使用者決定，2026-12-30 改；在那之前
     # 不論畫面選什麼一律兩區都出）。畫面看得到的才進檔 —— 兩邊不一樣的時候，
     # 沒有人會在 CSV 上發現。
     #
-    # 擺在這裡而不是進 _weekly_query：定案與重算那幾條路各自重撈過 rows，
-    # 條件寫在查詢裡就得跟著複製三份，漏掉一份就是那條路照樣出兩區。
+    # 擺在這裡而不是進 _weekly_rows：那一份是畫面與匯出共用的，而「顯示」
+    # 只管畫面要印哪一區。
     shown = _chosen_section(request.query_params)
     if shown:
         rows = [row for row in rows if row.section == shown]
@@ -1077,7 +944,7 @@ def _prepare(request: Request, session, *, format: str, amount_field: str,
         if not amount:
             continue
         try:
-            # 小計那幾欄的快照值是台幣，CRM 收的是美元（見 crm.TWD_FIELDS）
+            # 小計那幾欄算出來是台幣，CRM 收的是美元（見 crm.TWD_FIELDS）
             usd = crm.to_usd_micros(
                 amount, field=amount_field, fx_rate=row.used_fx_rate
             )
@@ -1136,27 +1003,19 @@ async def preview_export(
 
     # 先前已經出過的列（同一個金額欄）。擋不住重複上傳 CRM，但按下確認之前
     # 至少看得到
-    seen = exports.exported_lookup(
-        session, source_kind=exports.WEEKLY,
-        source_ids=[row.id for row in exported], amount_field=amount_field,
+    seen = exports.exported_weekly(
+        session, source_ids=[row.id for row in exported], amount_field=amount_field,
     )
-    already = [(row, seen[row.id]) for row in exported if row.id in seen]
+    already = [(row, seen[(row.id, row.payout_date)]) for row in exported
+               if (row.id, row.payout_date) in seen]
     label = crm.AMOUNT_FIELDS[amount_field]
-    # 定案與匯出合併之後，原本產生頁那三個警告要搬來這裡 —— 按下確認就會定案，
-    # 而定案不可逆（快照是已發放的錢的憑據）。少掉任何一個，人就是在不知情的
-    # 狀況下按下去。已經定案過的期間不會再動快照，那時這三段都不算。
+    # 原本產生頁的警告搬來這裡（定案與匯出 2026-12-29 合併）。擋住不發的那幾列
+    # 與撞號警示仍然要講：它們是「這一期少發了什麼」，按下去之前必須看得到。
     chosen, chosen_end = _chosen_period(session, request.query_params)
-    finalised = weekly_reports.latest(session, chosen) is not None
     report = weekly.generate(
         weekly_reports.source_rows(session),
         period_start=chosen, period_end=chosen_end,
     )
-    # 已經定案過的期間：拿現算的結果跟快照比，有差就讓人選要不要重算。
-    # 沒有這個出口的話，Eda 寄來更正版之後這一期永遠凍在舊數字。
-    changes = weekly_reports.changes(
-        session, report,
-        exported_ids=weekly_reports.exported_payout_ids(session, chosen),
-    ) if finalised else []
     return render(
         request,
         "data/export_preview.html",
@@ -1193,24 +1052,19 @@ async def preview_export(
             "problems": problems[:20],
             "problem_count": len(problems),
             "already": [
-                (f"{row.contract.buy_account}　{row.period_start} ～ {row.period_end}",
+                (f"{row.contract.buy_account}　{row.payout_date}",
                  code, file_name)
                 for row, (code, file_name) in already[:20]
             ],
             "already_count": len(already),
-            "finalised": finalised,
             "today": _today(),
             "period_start": chosen,
             "period_end": chosen_end,
-            # 還沒定案、而且這一期還沒走完 —— 按下去會把進行中的一期凍起來
-            "unfinished": not finalised and _today() <= chosen_end,
-            # 還沒定案時才列「擋住不發」—— 已定案的那份快照裡本來就沒有它們
-            "blocked": [] if finalised else report.blocked[:20],
-            "blocked_count": 0 if finalised else len(report.blocked),
-            "changes": changes[:20],
-            "changes_count": len(changes),
-            "risky_count": sum(1 for c in changes if c.exported),
-            "collision": None if finalised else weekly_reports.collisions(
+            # 這一期還沒走完 —— 按下去出的是半期的錢
+            "unfinished": _today() <= chosen_end,
+            "blocked": report.blocked[:20],
+            "blocked_count": len(report.blocked),
+            "collision": weekly_reports.collisions(
                 session, period_start=chosen, period_end=chosen_end
             ),
             "truncated": truncated,
@@ -1231,18 +1085,12 @@ async def export_periods(
     amount_field: Annotated[str, Form()] = crm.DEFAULT_AMOUNT_FIELD,
     expected_rows: Annotated[int | None, Form()] = None,
     expected_net: Annotated[int | None, Form()] = None,
-    recompute: Annotated[str | None, Form()] = None,
 ):
-    """真的產檔：定案這一期（還沒定案的話）、登記匯出紀錄、蓋章、送出檔案。
-
-    定案與匯出是同一個動作（使用者決定，2026-12-29）—— 原本拆成「產生週表」
-    與「匯出」兩顆按鈕，但那是兩步做一件事。
-    """
+    """真的產檔：登記匯出紀錄、記下帶走了哪幾筆、送出檔案。"""
     amount_field = amount_field or crm.DEFAULT_AMOUNT_FIELD
     try:
         exported, movements, problems, truncated = _prepare(
             request, session, format=format, amount_field=amount_field,
-            finalise=user.username, recompute=bool(recompute),
         )
     except _Rejected:
         return _back(request, "/periods")
@@ -1276,19 +1124,24 @@ async def export_periods(
         return _back(request, "/periods")
 
     # 逐列綁定來源資料（需求第 6 節第 2 點）。「這筆出過沒」問的是 export_line，
-    # 而且帶著金額欄 —— 小計與 MT 扣帳是兩筆不同的錢，各自獨立。
+    # 而且帶著發放日與金額欄 —— 同一張合約每個月發一次，而同一期的小計與
+    # MT 扣帳是兩筆不同的錢，三者各自獨立。
+    #
     # 與產檔在同一個交易裡 —— 檔送出去了卻沒記到，下次就會再送一次同樣的錢。
-    exports.record_lines(
-        session,
-        export_code=record.code,
-        source_kind=exports.WEEKLY,
-        source_ids=[row.id for row in exported],
-        amount_field=amount_field,
-    )
-    # 來源列上再留一份「最近一次」，列表頁與對帳時一眼看得到
+    # 發放日逐列不同，所以一天一組（2026-12-31 之前是一次寫完，那時 source_id
+    # 指的是快照列、自己就帶著期別）。
+    by_date: dict[date, list[int]] = {}
     for row in exported:
-        row.export_code = record.code
-        row.export_file_name = record.file_name
+        by_date.setdefault(row.payout_date, []).append(row.id)
+    for payout_date, source_ids in by_date.items():
+        exports.record_lines(
+            session,
+            export_code=record.code,
+            source_kind=exports.WEEKLY,
+            source_ids=source_ids,
+            amount_field=amount_field,
+            payout_date=payout_date,
+        )
 
     session.commit()
     return _download(body, fmt=format, file_name=record.file_name)
@@ -1343,8 +1196,8 @@ def _weekly_table_rows(rows, *, exported: dict[int, tuple[str, str]]) -> list[di
             "entry_cost": p.entry_cost,
             "subtotal": p.subtotal,
             "mt_debit": p.mt_debit,
-            "export_code": exported.get(p.id, (None, None))[0],
-            "export_file_name": exported.get(p.id, (None, None))[1],
+            "export_code": exported.get((p.id, p.payout_date), (None, None))[0],
+            "export_file_name": exported.get((p.id, p.payout_date), (None, None))[1],
         }
         for p in rows
     ]
@@ -1359,10 +1212,8 @@ def _weekly_table_sections(session, rows, *, amount_field: str):
     hidden = table_columns.hidden_map(
         session, (table_columns.WEEKLY_BONUS, table_columns.WEEKLY_PERF3)
     )
-    exported = exports.exported_lookup(
-        session, source_kind=exports.WEEKLY,
-        source_ids=[r.id for r in rows if r.id is not None],
-        amount_field=amount_field,
+    exported = exports.exported_weekly(
+        session, source_ids=[r.id for r in rows], amount_field=amount_field,
     )
     sections, money_fields = [], set()
     for key, name, table in WEEKLY_SECTION_TABLES:
@@ -1391,14 +1242,10 @@ def _prepare_weekly_table(request: Request, session, *, format: str):
 
     amount_field = _chosen_amount_field(request.query_params)
     chosen, chosen_end = _chosen_period(session, request.query_params)
-    stmt, _ = _weekly_query(request.query_params, chosen, chosen_end, amount_field)
-    rows = session.scalars(stmt.limit(EXPORT_LIMIT)).all()
-    # 與畫面同一條判斷：這一段撈不到快照列就是還沒定案，改印現算的結果
-    estimated = not rows
-    if estimated:
-        values, _ = parse_values(WEEKLY_FILTERS, request.query_params)
-        rows = filter_rows(_estimate_rows(session, chosen, chosen_end),
-                           WEEKLY_FILTERS, values)[:EXPORT_LIMIT]
+    rows, _ = _weekly_rows(
+        session, request.query_params, chosen, chosen_end, amount_field
+    )
+    rows = rows[:EXPORT_LIMIT]
 
     # 「顯示」選了哪一區就只出哪一區 —— 跟 CRM 那一份同一條規則，也跟畫面一致
     shown = _chosen_section(request.query_params)
@@ -1408,16 +1255,15 @@ def _prepare_weekly_table(request: Request, session, *, format: str):
     if not rows:
         flash(request, "目前的期間與篩選條件下沒有資料可以匯出。", "error")
         raise _Rejected
-    return rows, amount_field, estimated, len(rows) == EXPORT_LIMIT
+    return rows, amount_field, len(rows) == EXPORT_LIMIT
 
 
-def _weekly_table_summary(request, rows, *, format: str, estimated: bool) -> list[tuple]:
+def _weekly_table_summary(request, rows, *, format: str) -> list[tuple]:
     shown = _chosen_section(request.query_params)
     return [
         # summary 的值是原樣輸出的純文字，不是 Markdown —— 寫 ** 只會印出星號
         ("內容", "週表的表格，給人核對用。這不是 CRM 出入金檔，不能上傳 CRM"),
-        ("數字", "試算 —— 這一段還沒有快照，總表之後再改這些數字就會跟著變"
-                 if estimated else "快照"),
+        ("數字", "每次開頁都從總表現算 —— 總表之後再改，這些數字就會跟著變"),
         ("幣別", "照畫面原樣，不換匯：紅利、3%/3、業績3%、進場耗損、小計是台幣，"
                  "金額與 MT扣帳是美元。（換匯只發生在 CRM 出入金檔）"),
         ("區域", SECTION_NAMES[shown]
@@ -1436,7 +1282,7 @@ async def preview_weekly_table_export(
 ):
     """確認頁。與另外兩個匯出同一套：看過才產檔，離開不留痕跡。"""
     try:
-        rows, amount_field, estimated, truncated = _prepare_weekly_table(
+        rows, amount_field, truncated = _prepare_weekly_table(
             request, session, format=format
         )
     except _Rejected:
@@ -1458,7 +1304,7 @@ async def preview_weekly_table_export(
             "action_url": _query_url(request, "/periods/table-export"),
             "form_fields": [("format", format), ("expected_rows", len(rows))],
             "summary": _weekly_table_summary(
-                request, rows, format=format, estimated=estimated
+                request, rows, format=format
             ),
             "columns": [label for _, label in first.columns],
             "preview_rows": [
@@ -1491,7 +1337,7 @@ async def export_weekly_table(
     expected_rows: Annotated[int | None, Form()] = None,
 ):
     try:
-        rows, amount_field, _estimated, _truncated = _prepare_weekly_table(
+        rows, amount_field, _truncated = _prepare_weekly_table(
             request, session, format=format
         )
     except _Rejected:

@@ -33,10 +33,14 @@ NICE = (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10)
 
 # ── 格式 ────────────────────────────────────────────────────────────
 def money(micros: int) -> str:
-    """$1,234 —— 統計圖上的錢不印小數，差一塊錢看不出圖形差異。"""
+    """NT$1,234 —— 統計圖上的錢不印小數，差一塊錢看不出圖形差異。
+
+    冠 NT$ 而不是 $：這一頁的錢全是台幣（2026-12-31 改的），而 MT 扣帳與合約
+    金額在別的頁面是美元。兩種錢差 33 倍，光看數字分不出來。
+    """
     value = from_micros(int(micros))
     sign = "-" if value < 0 else ""
-    return f"{sign}${abs(value):,.0f}"
+    return f"{sign}NT${abs(value):,.0f}"
 
 
 def short(micros: float) -> str:
@@ -106,6 +110,15 @@ def every_nth(min_gap: float, slot: float) -> int:
 
 
 # ── SVG 基本件 ──────────────────────────────────────────────────────
+def bar_width(slot: float, *, cap: float = 96.0, floor: float = 6.0) -> float:
+    """長條寬度跟著格子走：留 45% 當間隙，但間隙最多 48px。
+
+    不能給固定上限。13 桶時每格 81px，卡死在 15px 的長條填充率只有 19%，
+    看起來像資料缺了一半 —— 而那段期間的資料是滿的。比例式讓密度跟桶數無關。
+    """
+    return max(floor, min(cap, slot - min(48.0, slot * 0.45)))
+
+
 def bar(x: float, w: float, base: float, tip: float, r: float = 6) -> str:
     """長條。圓角只在遠離基線的那一端（dataviz: 4px rounded data-ends）。"""
     h = abs(tip - base)
@@ -183,7 +196,7 @@ def _empty(message: str) -> str:
 
 # ── 圖 1：期間流量與剩餘金額（上下兩格共用 X 軸，不用雙軸）────────────
 def flows(rows: list[tuple[Bucket, Flow]], balance: list[tuple[Bucket, int]],
-          opening: int, covered: date | None, grain: str, w: float = W) -> str:
+          opening: int, grain: str, w: float = W) -> str:
     if not rows:
         return _empty("這段期間沒有任何進出。")
 
@@ -194,7 +207,7 @@ def flows(rows: list[tuple[Bucket, Flow]], balance: list[tuple[Bucket, int]],
 
     pw = w - ML - MR
     slot = pw / len(rows)
-    bw = max(2.0, min(15.0, slot - 6))
+    bw = bar_width(slot)
     a_top, a_h, b_top, b_h = 18, 190, 232, 96
     axis_y = b_top + b_h + 18
     height = axis_y + 16
@@ -219,23 +232,6 @@ def flows(rows: list[tuple[Bucket, Flow]], balance: list[tuple[Bucket, int]],
 
     s = [f'<svg viewBox="0 0 {w} {height}" width="100%" height="{height}" role="img" '
          f'aria-label="每期入金、出金、MT扣帳與剩餘金額">']
-    s.append('<defs><pattern id="hatch" width="7" height="7" patternTransform="rotate(45)" '
-             'patternUnits="userSpaceOnUse">'
-             '<line x1="0" y1="0" x2="0" y2="7" class="hatchline"/></pattern></defs>')
-
-    # 未涵蓋區：灰底斜線，不是 0 —— 週表還沒產到那裡，出金是未知
-    uncovered = next((i for i, (b, _) in enumerate(rows)
-                      if covered is None or b.end > covered), None)
-    if uncovered is not None:
-        ux = ML + slot * uncovered
-        for top, hh in ((a_top, a_h), (b_top, b_h)):
-            s.append(f'<rect class="uncovered" x="{ux:.1f}" y="{top}" '
-                     f'width="{w - MR - ux:.1f}" height="{hh}" fill="url(#hatch)"/>')
-        # 靠右貼邊：放左上角會跟圖頂那個峰值數字疊在一起（未涵蓋區的左緣
-        # 常常就在最高的那根附近）
-        s.append(f'<text class="uncovered-label" x="{w - MR - 6}" y="{a_top + 13}" '
-                 f'text-anchor="end">尚未產生週表</text>')
-
     s.append(grid_rows(a_lo, a_hi, a_top, a_h, [a_hi, a_hi / 2, 0, nice_round(a_lo * 0.6)]))
     steps = int(round((b_hi - b_lo) / b_step))
     s.append(grid_rows(b_lo, b_hi, b_top, b_h, [b_lo + b_step * i for i in range(steps + 1)]))
@@ -324,7 +320,7 @@ def breakdown(rows: list[tuple[Bucket, Flow]], w: float = NARROW) -> str:
 
     pw = w - ML - MR
     slot = pw / len(rows)
-    bw = max(6.0, min(96.0, slot - min(48.0, slot * 0.45)))
+    bw = bar_width(slot)
     top, h = 24, 210
     axis_y = top + h + 20
     height = axis_y + 16

@@ -204,7 +204,7 @@ def total_fields(table: str, hidden: Iterable[str]) -> list[str]:
     只加總看得到的金額欄 —— 藏起來的欄位沒有格子可以放那個數字，而且合計列
     與表頭跑同一份欄位，格數才對得齊。
 
-    欄位名就是 model 上的欄位名（Contract.subtotal、WeeklyPayout.bonus…），
+    欄位名就是列上的欄位名（Contract.subtotal、週表那條路的 bonus…），
     所以加總直接拿它去組 SQL。
     """
     return [c.key for c in screen_columns(table, hidden) if c.money]

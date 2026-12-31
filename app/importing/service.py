@@ -388,7 +388,6 @@ def commit_import(
     actor: str,
     accept_errors: bool,
     actor_role: str | None = None,
-    overwrite_keys: set[tuple[str, str]] | None = None,
 ) -> ImportBatch:
     """把 parsed 批次收進正式資料。
 
@@ -453,9 +452,7 @@ def commit_import(
             raise DuplicateImport(existing) from exc
         raise
 
-    counts = write_records(
-        session, batch, actor=actor, overwrite_keys=overwrite_keys or set()
-    )
+    counts = write_records(session, batch, actor=actor)
 
     record_action(
         session,

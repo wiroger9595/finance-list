@@ -82,22 +82,15 @@ def imported(session, w_master):
     return preview
 
 
-# 2026-12-28 發現：(買入帳號, 進場日期) 在總表裡不是唯一的。371 個資料列只有
-# 350 個相異身分，13 組重複吃掉 21 列，而那些重複是**不同的錢**：客戶NZ8
-# (50183, 2026-10-21) 有四列，金額 140000/20000/30000/50000、匯率各不相同、
-# 紅利合計 217,992，現在只會留下一列。
+# 2026-12-28 發現、2026-12-31 修掉：(買入帳號, 進場日期) 在總表裡不是唯一的。
+# 371 個資料列只有 350 個相異身分，13 組重複吃掉 21 列，而那些重複是**不同的
+# 錢**：客戶NZ8 (50183, 2026-10-21) 有四列，金額 140000/20000/30000/50000、
+# 匯率各不相同、紅利合計 217,992。
 #
-# 這是身分模型的問題（2026-12-23-合約身分與期間-design.md），不是本案的範圍。
-# 等 Robert 決定怎麼改之前，下面這幾條用 xfail 記著，修好會變 XPASS。
-COLLAPSED = "(買入帳號, 進場日期) 不唯一，21 列被收斂掉 —— 待身分模型決議"
+# uq_contract_identity 拿掉之後（migration e3b7c05a4821），總表一列就是一張
+# 合約、匯入改成全量重建。下面這幾條原本掛 xfail，現在是正式的期望值。
 
 
-def test_master_sheet_rows_collapse_on_a_duplicate_identity(session, imported):
-    """現況：371 列進來只剩 350 張合約。這條釘的是「問題還在」。"""
-    assert session.scalar(select(func.count()).select_from(Contract)) == 350
-
-
-@pytest.mark.xfail(reason=COLLAPSED, strict=True)
 def test_every_row_of_the_master_sheet_lands(session, imported):
     assert session.scalar(select(func.count()).select_from(Contract)) == 371
 
@@ -108,7 +101,6 @@ def test_nothing_is_rejected(session, imported):
     assert [(e.row_number, e.column_name, e.reason) for e in errors] == []
 
 
-@pytest.mark.xfail(reason=COLLAPSED, strict=True)
 def test_bonus_day_patterns_are_exactly_these_four(session, imported):
     days = session.scalar(
         select(func.count()).select_from(Contract)
@@ -123,7 +115,6 @@ def test_bonus_day_patterns_are_exactly_these_four(session, imported):
     assert statuses == {"出金": 89, "平倉": 13, "周年(已平倉)": 13}
 
 
-@pytest.mark.xfail(reason=COLLAPSED, strict=True)
 def test_coefficients_are_only_20_and_18(session, imported):
     """規格說 20、18 或 17，但這份檔裡還沒有 17（X2 註解說 2025/11/4 才降息）。
 
@@ -136,18 +127,25 @@ def test_coefficients_are_only_20_and_18(session, imported):
     assert counts == {"20": 166, "18": 179, None: 26}
 
 
-@pytest.mark.xfail(reason=COLLAPSED, strict=True)
 def test_rows_without_a_coefficient_are_all_closed_out(session, imported):
-    """係數空白的 26 列全是平倉／周年(已平倉)，紅利本來就空白 —— 不是漏讀。"""
+    """係數空白的 26 列全是平倉／周年(已平倉)，都沒有紅利 —— 不是漏讀。
+
+    「沒有紅利」在檔案裡有兩種寫法：7 列是空白、19 列是數字 0。兩種都要收得
+    進來而且都算沒有 —— 只認空白的話，那 19 列會看起來像「紅利是 0 元」與
+    「紅利不知道」分不開。
+
+    （21 列全部落地之前這裡只看得到 7 列空白的那一種，所以原本寫的是
+    `all(r.bonus is None)`。）
+    """
     rows = session.scalars(
         select(Contract).where(Contract.rate_coefficient.is_(None))
     ).all()
     assert len(rows) == 26
     assert {r.bonus_status for r in rows} == {"平倉", "周年(已平倉)"}
-    assert all(r.bonus is None for r in rows)
+    assert all((r.bonus or 0) == 0 for r in rows)
+    assert sum(1 for r in rows if r.bonus is None) == 7
 
 
-@pytest.mark.xfail(reason=COLLAPSED, strict=True)
 def test_bonus_days_are_always_thirty(session, imported):
     assert dict(session.execute(
         select(Contract.bonus_days, func.count()).group_by(Contract.bonus_days)
@@ -178,7 +176,7 @@ def test_contract_numbers_are_collected_but_remarks_are_not(session, imported):
     """
     assert session.scalar(
         select(func.count()).select_from(Contract).where(Contract.doc_no.is_not(None))
-    ) == 329      # 檔案有 342 個，350 張合約收斂掉其中 13 個（見 COLLAPSED）
+    ) == 342      # 檔案裡就是 342 個；371 列全部落地之後一個都不會少
     assert session.scalar(
         select(func.count()).select_from(Contract).where(Contract.remark.is_not(None))
     ) == 0

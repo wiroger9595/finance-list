@@ -37,7 +37,9 @@
       // 匯出不分頁 —— 帶著 page 進匯出網址只會讓人以為出的是這一頁
       next.delete("page");
       next.delete("per_page");
-      next.set("format", format);
+      // 格式現在在確認頁選，連結上通常沒有。不判斷的話會寫出 format=null，
+      // 而後端拿到那個字串既不是 xlsx 也不是 csv
+      if (format) next.set("format", format);
       link.href = `${url.pathname}?${next.toString()}`;
     }
   }

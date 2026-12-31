@@ -1,7 +1,10 @@
-"""從總表產生週表的網頁流程：產生 → 顯示 → 重算。
+"""週表的網頁流程：顯示 → 匯出。
 
 計算規則本身由 test_weekly.py 拿 Eda 的 6 張真實週表釘死，這裡測的是流程：
-期間入口、確認頁、寫入快照、重算時的保護。
+期間入口、確認頁、匯出之後「這筆出過沒」答得對不對。
+
+2026-12-31 拔掉 weekly_report / weekly_payout 兩張快照表，發放改成每次從總表
+現算，所以「定案」「重算」那一整組流程連同測試一起不見了。
 """
 
 from __future__ import annotations
@@ -11,7 +14,7 @@ from datetime import date
 import pytest
 from sqlalchemy import func, select
 
-from app.models import Contract, WeeklyPayout, WeeklyReport
+from app.models import Contract, ExportLine
 
 PERIOD = "2026-12-12"      # 20261212-20261218，與 Eda 的表名同一期
 PERIOD_END = "2026-12-18"
@@ -248,18 +251,11 @@ def test_a_finished_period_does_not_nag(client, user, contracts, monkeypatch):
     assert "這一期還沒結束" not in page
 
 
-# ─── 匯出時自動定案（2026-12-29）──────────────────────────────────────────
+# ─── 匯出（2026-12-31 起不寫快照）──────────────────────────────────────────
 
-def test_export_finalises_the_period_when_there_is_no_snapshot(client, user, session, contracts):
-    """只有一顆按鈕：按匯出就順便把這一期定案。
-
-    拆成「產生」「匯出」兩步時，每次都得先產生再匯出 —— 兩個動作做一件事。
-    """
-    from app.models import WeeklyReport
-
+def test_export_writes_no_snapshot(client, user, session, contracts):
+    """匯出只產檔與留痕，不再把這一期凍成快照。"""
     login(client)
-    assert session.scalar(select(func.count()).select_from(WeeklyReport)) == 0
-
     query = f"period={PERIOD}&period_end={PERIOD_END}"
     client.get(f"/periods/export?{query}&format=csv")
     response = client.post(f"/periods/export?{query}", data={"format": "csv"},
@@ -267,27 +263,46 @@ def test_export_finalises_the_period_when_there_is_no_snapshot(client, user, ses
 
     assert response.status_code == 200, "應該直接拿到檔案"
     session.expire_all()
-    saved = session.scalars(select(WeeklyReport)).all()
-    assert len(saved) == 1, "匯出要順便留下快照"
-    assert saved[0].period_start.isoformat() == PERIOD
+    assert "weekly_payout" not in Contract.metadata.tables
+    assert "weekly_report" not in Contract.metadata.tables
 
 
-def test_export_does_not_overwrite_an_existing_snapshot(client, user, session, contracts):
-    """已經有快照就用舊的 —— 那是已經發出去的錢，重算會把它洗掉。"""
-    from app.models import WeeklyReport
+def test_export_records_which_payment_it_took(client, user, session, contracts):
+    """「這筆出過沒」問的是 (合約, 發放日, 金額欄)。
 
+    發放現算、沒有自己的主鍵，所以 source_id 放的是合約 —— 少了發放日的話，
+    同一張合約第一期出過之後，往後每一期都會被當成已匯出。
+    """
     login(client)
     query = f"period={PERIOD}&period_end={PERIOD_END}"
     client.get(f"/periods/export?{query}&format=csv")
-    client.post(f"/periods/export?{query}", data={"format": "csv"}, follow_redirects=False)
+    client.post(f"/periods/export?{query}", data={"format": "csv"},
+                follow_redirects=False)
     session.expire_all()
-    first = session.scalars(select(WeeklyReport)).one()
 
-    client.post(f"/periods/export?{query}", data={"format": "csv"}, follow_redirects=False)
-    session.expire_all()
-    after = session.scalars(select(WeeklyReport)).all()
-    assert len(after) == 1, f"不該再寫一份快照，現在有 {len(after)} 份"
-    assert after[0].id == first.id
+    lines = session.scalars(select(ExportLine)).all()
+    assert len(lines) == 1
+    assert lines[0].source_kind == "weekly"
+    assert lines[0].source_id == contracts[0].id
+    assert lines[0].payout_date == date(2026, 12, 12)
+
+
+def test_the_next_period_is_not_already_exported(client, user, session, contracts):
+    """同一張合約下個月那一筆是另一筆錢，不能因為這個月出過就被濾掉。
+
+    漏掉這條就是漏發 —— 而且畫面上看起來完全正常。
+    """
+    login(client)
+    query = f"period={PERIOD}&period_end={PERIOD_END}"
+    client.get(f"/periods/export?{query}&format=csv")
+    client.post(f"/periods/export?{query}", data={"format": "csv"},
+                follow_redirects=False)
+
+    # 下一期（1/09～1/15 含 1/12 那個紅利日），只看「尚未匯出」
+    page = client.get("/periods?period=2027-01-09&period_end=2027-01-15"
+                      "&exported=no").text
+    shown = page.split("data-table", 1)[-1]
+    assert "客戶AM5" in shown
 
 
 def test_there_is_no_separate_generate_button(client, user, contracts):
@@ -375,8 +390,6 @@ def test_the_collision_warning_shows_before_you_export(client, user, session):
     assert "撞號" in page, "這一期真的少發，確認頁要講"
 
 
-# ─── 重算已定案的期間（2026-12-29）────────────────────────────────────────
-
 def _export(client, *, period=PERIOD, period_end=PERIOD_END, **data):
     from urllib.parse import urlencode
 
@@ -384,67 +397,3 @@ def _export(client, *, period=PERIOD, period_end=PERIOD_END, **data):
     client.get(f"/periods/export?{query}&format=csv")
     return client.post(f"/periods/export?{query}", data={"format": "csv", **data},
                        follow_redirects=False)
-
-
-def test_the_confirm_page_shows_what_a_recompute_would_change(client, user, session,
-                                                              contracts):
-    """快照存在、但總表後來改了 —— 確認頁要列出差在哪，不然人不知道有得選。"""
-    login(client)
-    _export(client)                                   # 先定案一次
-
-    row = session.scalars(select(Contract)).first()
-    row.amount_usd = row.amount_usd * 2               # 總表改了
-    session.commit()
-
-    page = client.get(f"/periods/export?period={PERIOD}&period_end={PERIOD_END}"
-                      "&format=csv").text
-    assert "用最新的總表重算" in page
-    assert "金額會變" in page
-
-
-def test_nothing_offered_when_the_numbers_still_match(client, user, session, contracts):
-    login(client)
-    _export(client)
-    page = client.get(f"/periods/export?period={PERIOD}&period_end={PERIOD_END}"
-                      "&format=csv").text
-    assert "用最新的總表重算" not in page
-
-
-def test_recompute_updates_the_snapshot_in_place(client, user, session, contracts):
-    """勾了才覆寫，而且是更新同一份快照不是再開一份。"""
-    from app.models import WeeklyReport
-
-    login(client)
-    _export(client)
-    session.expire_all()
-    before = session.scalars(select(WeeklyPayout)).one()
-    was = before.subtotal
-
-    row = session.scalars(select(Contract)).first()
-    row.amount_usd = row.amount_usd * 2
-    session.commit()
-
-    _export(client, recompute="1")
-    session.expire_all()
-    after = session.scalars(select(WeeklyPayout)).one()
-    assert after.id == before.id, "要更新同一列，不是換一批新的"
-    assert after.subtotal != was, "數字要跟著總表更新"
-    assert session.scalar(select(func.count()).select_from(WeeklyReport)) == 2, (
-        "重算要留下第二份 WeeklyReport —— 誰在什麼時候重算的要查得到"
-    )
-
-
-def test_without_the_box_the_snapshot_is_left_alone(client, user, session, contracts):
-    """沒勾就不動 —— 那是已經發出去的錢。"""
-    login(client)
-    _export(client)
-    session.expire_all()
-    was = session.scalars(select(WeeklyPayout)).one().subtotal
-
-    row = session.scalars(select(Contract)).first()
-    row.amount_usd = row.amount_usd * 2
-    session.commit()
-
-    _export(client)                                   # 沒帶 recompute
-    session.expire_all()
-    assert session.scalars(select(WeeklyPayout)).one().subtotal == was

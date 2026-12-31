@@ -31,8 +31,10 @@ DATA = "data"
 # 常數留著是因為舊的 export_line 列裡存著這個字串
 PERIOD = "period"
 CONTRACT = "contract"
-# weekly_payout 的一列（系統從總表算出來的那一期），與 PERIOD 各自獨立 ——
-# 兩邊的 id 是兩個不相干的序號，混用會把別人的匯出紀錄算到自己頭上
+# 某一張合約在某一期的發放（系統從總表即時算出來的）。source_id 放的是
+# 合約 id，發放日另外存在 payout_date —— 同一張合約每個月都發一次，少了日期
+# 就分不出是哪一次。與 PERIOD、CONTRACT 的 id 各自獨立，混用會把別人的匯出
+# 紀錄算到自己頭上
 WEEKLY = "weekly"
 
 GENERATED = "generated"
@@ -217,11 +219,13 @@ def record_lines(
     source_kind: str,
     source_ids: list[int],
     amount_field: str | None = None,
+    payout_date: date | None = None,
 ) -> None:
     """把這次匯出帶走的每一列記下來。
 
-    「這筆出過沒」要針對 (來源列, 金額欄) 問 —— 同一期的小計與 MT 扣帳是兩筆
-    不同的錢，各自獨立。來源列上那兩個欄位只放得下最近一次，答不了這個問題。
+    「這筆出過沒」要針對 (來源列, 發放日, 金額欄) 問 —— 同一期的小計與 MT 扣帳
+    是兩筆不同的錢，各自獨立；而週表那條線的來源列是合約，同一張合約每個月
+    發一次，不帶發放日就分不出是哪一次。
 
     走批次 insert：Turso 上每個 statement 是一次網路往返（見 README）。
     """
@@ -237,6 +241,7 @@ def record_lines(
                 "source_kind": source_kind,
                 "source_id": source_id,
                 "amount_field": amount_field,
+                "payout_date": payout_date,
                 "created_at": now,
             }
             for source_id in source_ids
@@ -250,6 +255,7 @@ def exported_lookup(
     source_kind: str,
     source_ids: list[int],
     amount_field: str | None = None,
+    payout_date: date | None = None,
 ) -> dict[int, tuple[str, str]]:
     """這些列在這個金額欄上出過哪一次匯出：{來源列 id: (編號, 檔名)}。
 
@@ -268,13 +274,50 @@ def exported_lookup(
             ExportLine.amount_field.is_(None)
             if amount_field is None
             else ExportLine.amount_field == amount_field,
+            ExportLine.payout_date.is_(None)
+            if payout_date is None
+            else ExportLine.payout_date == payout_date,
         )
         .order_by(ExportLine.id)
     )
     return {row[0]: (row[1], row[2]) for row in session.execute(stmt)}
 
 
-def exported_ids(*, source_kind: str, amount_field: str | None = None):
+def exported_weekly(
+    session: Session,
+    *,
+    source_ids: list[int],
+    amount_field: str | None = None,
+) -> dict[tuple[int, date], tuple[str, str]]:
+    """週表那條線的「出過沒」：{(合約 id, 發放日): (編號, 檔名)}。
+
+    發放現算、沒有自己的主鍵，所以鍵是 (合約, 發放日) 這一對 —— 只用合約的話，
+    同一張合約第一期出過之後，往後每一期都會被當成已匯出（見 ExportLine）。
+
+    一次問完整頁的列，不是一列問一次：Turso 上每個 statement 是一次網路往返。
+    """
+    if not source_ids:
+        return {}
+    stmt = (
+        select(ExportLine.source_id, ExportLine.payout_date,
+               ExportLine.export_code, ExportRecord.file_name)
+        .join(ExportRecord, ExportRecord.code == ExportLine.export_code)
+        .where(
+            ExportLine.source_kind == WEEKLY,
+            ExportLine.source_id.in_(source_ids),
+            ExportLine.payout_date.is_not(None),
+            ExportRecord.status != VOIDED,
+            ExportLine.amount_field.is_(None)
+            if amount_field is None
+            else ExportLine.amount_field == amount_field,
+        )
+        .order_by(ExportLine.id)
+    )
+    return {(row[0], row[1]): (row[2], row[3]) for row in session.execute(stmt)}
+
+
+def exported_ids(*, source_kind: str, amount_field: str | None = None,
+                 payout_date: date | None = None):
     """子查詢：這個金額欄已經出過的來源列 id。給列表頁的「尚未匯出」篩選用。
 
     一定要 join export_record 把作廢的排除掉 —— 漏了這個，作廢之後「只匯
@@ -289,5 +332,8 @@ def exported_ids(*, source_kind: str, amount_field: str | None = None):
             ExportLine.amount_field.is_(None)
             if amount_field is None
             else ExportLine.amount_field == amount_field,
+            ExportLine.payout_date.is_(None)
+            if payout_date is None
+            else ExportLine.payout_date == payout_date,
         )
     )

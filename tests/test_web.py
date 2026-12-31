@@ -282,31 +282,30 @@ def commit_at(client, batch_url, **data):
     return batch_id
 
 
-def test_preview_page_shows_row_status_summary(client, user, reviewer):
+def test_preview_says_what_the_import_will_do(client, user, reviewer):
+    """預覽頁要講「拿這批比對更新現有幾列」。
+
+    逐列到底是新增還是更新，要等 commit 當下用同一組身分鍵算才準 —— 預覽
+    到 commit 之間現有資料可能已經被別批改過，所以這裡只講總量。
+    """
     login(client)
     setup_contract_profile(client)
     commit_at(client, upload_contract(client).headers["location"])
 
-    # 第二週的檔：舊兩列 + 新一列
     url = upload_contract(client, CONTRACT_CSV_WEEK_TWO, "w2.csv").headers["location"]
-    page = client.get(url)
-    assert "已收過 2 列" in page.text
-    assert "新增 1 列" in page.text
+    page = client.get(url).text
+    assert "比對更新" in page
+    assert "現有的 2 列" in page
+    assert "這批的 3 列" in page
+    assert 'name="overwrite"' not in page
 
 
-def test_conflict_row_offers_an_overwrite_checkbox(client, user, reviewer):
-    login(client)
-    setup_contract_profile(client)
-    commit_at(client, upload_contract(client).headers["location"])
+def test_reimport_rebuilds_with_the_new_values(client, user, session, reviewer):
+    """改過的值重匯就生效，畫面上不必勾任何東西。
 
-    changed = CONTRACT_CSV.replace("100.00", "999.00")
-    page = client.get(upload_contract(client, changed, "w-changed.csv").headers["location"])
-    assert "衝突 1 列" in page.text
-    assert 'name="overwrite"' in page.text
-    assert "22168@2026-12-21" in page.text
-
-
-def test_conflict_does_not_block_committing(client, user, session, reviewer):
+    2026-12-31 之前這裡是兩條：沒勾就保留舊值、勾了才覆蓋。那套勾選框隨著
+    全量重建一起退場了（見 importing/writing.write_records）。
+    """
     from app.models import Contract
 
     login(client)
@@ -317,28 +316,20 @@ def test_conflict_does_not_block_committing(client, user, session, reviewer):
     url = upload_contract(client, changed, "w-changed2.csv").headers["location"]
     batch_id = int(url.rsplit("/", 1)[1])
     response = commit_batch(client, batch_id, follow_redirects=True)
+
     assert "已匯入" in response.text
-    # 沒勾選就不覆蓋
-    assert 999_000_000 not in {c.amount_usd for c in session.query(Contract).all()}
+    amounts = {c.amount_usd for c in session.query(Contract).all()}
+    assert 999_000_000 in amounts
+    assert 100_000_000 not in amounts
 
 
-def test_checked_conflict_is_overwritten(client, user, session, reviewer):
-    from app.models import Contract
+def test_committed_batch_shows_what_it_actually_took(client, user, reviewer):
+    """已匯入的批次要顯示 commit 當下真正寫進去的計數，不是現在重算的結果。
 
-    login(client)
-    setup_contract_profile(client)
-    commit_at(client, upload_contract(client).headers["location"])
-
-    changed = CONTRACT_CSV.replace("100.00", "999.00")
-    url = upload_contract(client, changed, "w-changed3.csv").headers["location"]
-    commit_at(client, url, overwrite="22168@2026-12-21")
-    assert 999_000_000 in {c.amount_usd for c in session.query(Contract).all()}
-
-
-def test_committed_batch_shows_what_it_actually_took(client, user):
-    """commit 後重算會變成「新增 0 列」—— 看起來像什麼都沒收進去。
-
-    已匯入的批次要顯示 commit 當下寫進去的計數。
+    **reviewer 這個 fixture 是 2026-12-31 補的。** 原本沒帶，commit_batch 用一個
+    不存在的 wendy 登入、確認其實失敗了，批次一直停在 parsed —— 而當時 parsed
+    與 committed 兩個分支都印「新增 N 列」，所以測試照樣綠。這條測的東西從來
+    沒被執行過。
     """
     login(client)
     setup_contract_profile(client)
@@ -350,17 +341,24 @@ def test_committed_batch_shows_what_it_actually_took(client, user):
     assert "新增 2 列" in page.text
 
 
-def test_conflicts_beyond_the_display_limit_are_called_out(client, user, monkeypatch, reviewer):
-    """衝突列超出顯示上限時，數字看得到但沒有勾選框可以勾 —— 要講出來。"""
+def test_the_import_counts_cover_rows_beyond_the_display_limit(
+    client, user, monkeypatch, reviewer
+):
+    """畫面只畫得出前幾列，但「會寫入幾列」講的是整批。
+
+    2026-12-31 之前這裡測的是「衝突列超出上限就勾不到，要講出來」。勾選框
+    退場了，但「數字涵蓋整批、不只畫得出來的那幾列」這條規矩還在 ——
+    錯的話審核的人會以為這批只有一列。
+    """
     login(client)
     setup_contract_profile(client)
     commit_at(client, upload_contract(client).headers["location"])
 
     monkeypatch.setattr("app.routes.imports.PREVIEW_DISPLAY_LIMIT", 1)
     changed = CONTRACT_CSV.replace("100.00", "999.00").replace("200.00", "888.00")
-    page = client.get(upload_contract(client, changed, "w-many.csv").headers["location"])
-    assert "衝突 2 列" in page.text
-    assert "只有前" in page.text
+    page = client.get(upload_contract(client, changed, "w-many.csv").headers["location"]).text
+    assert "這批的 2 列" in page
+    assert "只顯示前 1 列" in page
 
 
 def test_profile_settings_can_be_edited(client, user, session):

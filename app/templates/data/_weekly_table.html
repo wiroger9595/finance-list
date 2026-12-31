@@ -1,37 +1,18 @@
-{# 這一段是哪一段、數字出自哪幾份快照。
+{# 這一段是哪一段、合計多少。
 
    放在 partial 裡而不是 periods.html：期間就是篩選列第一個控制項，改日期走的
    是即時重畫，而即時重畫只換這個檔回傳的東西。留在整頁模板的話，表格換成新的
    一段了，標題還寫著舊的那一段。data-count 是 filters.js 認得的那個標記。 #}
 <div data-count>
 <h2>{{ weekly_period }} ～ {{ weekly_period_end }}</h2>
-{% if weekly_reports %}
 <p class="hint">
   {# 紅利與業績3% 分開印：Eda 的表上是三格，只印一個總數的話對帳的人會拿它
      去比她的「紅利合計」，然後以為系統多算了錢 #}
   {{ weekly_total_rows }} 列，紅利合計 NT$ {{ weekly_bonus_subtotal | twd }}
   {%- if weekly_perf3_subtotal %} ＋ 業績3% NT$ {{ weekly_perf3_subtotal | twd }}
   ＝ 總計 NT$ {{ weekly_subtotal | twd }}{% endif %}。
-  出自 {{ weekly_reports | length }} 份快照：
-  {%- for r in weekly_reports %}
-  {{ r.period_start }}～{{ r.period_end }}（{{ r.generated_at | dt }} 由 {{ r.generated_by }}，規則 {{ r.rule_version }}）
-  {%- if not loop.last %}、{% endif %}
-  {%- endfor %}
+  這些數字<strong>每次開頁都從總表現算</strong>：總表改了，這裡就跟著變。
 </p>
-{% else %}
-{# 還沒產生快照時下面顯示的是現算的結果，不是空白 —— 但要講清楚它還沒定案 #}
-<p class="hint warn">
-  這段期間<strong>還沒有產生過快照</strong>，以下是依目前總表<strong>試算</strong>的結果：
-  總表之後再改，這些數字就會跟著變。按「匯出」會先把這一段定案再產檔。
-</p>
-{% endif %}
-{% for r in weekly_reports if r.collision_contracts %}
-<p class="hint warn">
-  {{ r.period_start }}～{{ r.period_end }} 有 {{ r.collision_contracts }} 列因為「買入帳號＋進場日」撞號被合併 ——
-  撞號的是不同的錢，所以這一段的金額<strong>不完整、會少發</strong>。
-  已請 Eda 在總表加一欄不重複的列編號（docs/eda-問題清單.md A0）。
-</p>
-{% endfor %}
 </div>
 
 {# 一格的內容。兩區共用這一份：兩張表的「誰、多少錢」永遠是同一件事，複製
@@ -70,7 +51,7 @@
   {%- elif c.key == 'exported' -%}
     {# 這一列的目前金額欄出過沒。問的是 export_line，所以換一個金額欄答案就
        不一樣 —— 小計出過不代表 MT 扣帳出過 #}
-    {%- set out = exported_map.get(p.id) -%}
+    {%- set out = exported_map.get((p.id, p.payout_date)) -%}
     {%- if out -%}<span class="ok">{{ out[0] }}</span><div class="hint">{{ out[1] }}</div>
     {%- else -%}<span class="null">尚未匯出</span>{%- endif -%}
   {%- else -%}

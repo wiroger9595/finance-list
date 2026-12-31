@@ -47,19 +47,17 @@
 </div>
 {% endif %}
 
-{# 按下確認就會順便定案這一期（定案與匯出是同一個動作）。定案不可逆 ——
-   快照是已發放的錢的憑據，所以下面這三個警告要在按下去之前看到。原本它們
+{# 下面這三個警告講的是「這一份檔少了什麼」，按下去之前必須看得到。原本它們
    在「產生週表」那一頁，那一頁拿掉之後搬來這裡。
-   已經定案過的期間不會再動快照，那時這三段全部不顯示；總表的匯出確認頁
-   不傳這些值，Undefined 是 falsy，所以也不會顯示。 #}
+   總表的匯出確認頁不傳這些值，Undefined 是 falsy，所以不會顯示。 #}
 {% if unfinished %}
 <div class="card warn-box">
   <h2>這一期還沒結束</h2>
   <p>
-    今天是 {{ today }}，這一段要到 {{ period_end }} 才結束。按下確認會把<strong>還沒走完的一期</strong>
-    定案成快照 —— 剩下這幾天才進來的合約不會再算進去。
+    今天是 {{ today }}，這一段要到 {{ period_end }} 才結束。這份檔裡只有<strong>到今天為止</strong>
+    算得出來的那幾列 —— 剩下這幾天才進來的合約不在裡面。
   </p>
-  <p class="hint">補算、提前試跑是合理的；只是想看看這一期長什麼樣的話，回週表看試算就好。</p>
+  <p class="hint">補算、提前試跑是合理的；只是想看看這一期長什麼樣的話，回週表看就好。</p>
 </div>
 {% endif %}
 
@@ -91,37 +89,6 @@
 </div>
 {% endif %}
 
-{% if changes %}
-<div class="card{% if risky_count %} warn-box{% endif %}">
-  <h2>這一期已經定案過，但總表後來改了 —— {{ changes_count }} 列金額會變</h2>
-  <p class="hint">
-    {% if risky_count %}
-    其中 <strong>{{ risky_count }} 列已經匯出過</strong>：那筆錢可能已經上傳 CRM，
-    重算之後快照變成新數字，對帳時就看不出原本發的是多少。
-    {% else %}
-    這些列還沒匯出過，重算是安全的。
-    {% endif %}
-    不勾下面那個框就不會動到快照，匯出的仍是原本定案的數字。
-  </p>
-  <table>
-    <thead><tr><th>買入帳號</th><th>欄位</th><th class="num">原本</th><th class="num">改成</th><th>出過沒</th></tr></thead>
-    <tbody>
-    {% for change in changes %}
-    <tr>
-      <td>{{ change.payout.contract.buy_account }}</td>
-      <td>{{ change.field }}</td>
-      <td class="num">{{ (change.before or 0) | twd }}</td>
-      <td class="num">{{ (change.after or 0) | twd }}</td>
-      <td>{% if change.exported %}<strong>已匯出</strong>{% else %}<span class="null">—</span>{% endif %}</td>
-    </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  {% if changes_count > changes | length %}
-  <p class="hint">另有 {{ changes_count - (changes | length) }} 列會變，未全部列出。</p>
-  {% endif %}
-</div>
-{% endif %}
 
 {% if already %}
 <div class="card">
@@ -162,16 +129,20 @@
 {% else %}
 <form method="post" action="{{ action_url }}" class="row" style="margin-top:16px">
   {% for name, value in form_fields %}
+  {%- if name != "format" %}
   <input type="hidden" name="{{ name }}" value="{{ value }}">
+  {%- endif %}
   {% endfor %}
-  {# 這一期已經定案過，但總表後來改了。預設**不動快照** —— 那是已經發出去的
-     錢。要刷新就得親手勾，而且勾之前先看到會變什麼。 #}
-  {% if changes %}
-  <label class="recompute">
-    <input type="checkbox" name="recompute" value="1">
-    用最新的總表重算（{{ changes_count }} 列<strong>金額會變</strong>{% if risky_count %}，其中 {{ risky_count }} 列<strong>已經匯出過</strong>{% endif %}）
+  {# 格式在這裡選，不在篩選列上 —— 那裡按 Excel／CSV 拆開會讓每種匯出都變成
+     兩顆按鈕，看起來像重複了。在這一頁問才有根據：要裝的是什麼就在上面。 #}
+  {% for name, value in form_fields %}{% if name == "format" %}
+  <label class="field inline">格式
+    <select name="format">
+      <option value="xlsx" {% if value == "xlsx" %}selected{% endif %}>Excel（.xlsx）</option>
+      <option value="csv" {% if value == "csv" %}selected{% endif %}>CSV</option>
+    </select>
   </label>
-  {% endif %}
+  {% endif %}{% endfor %}
   {% if problems %}
   <button type="submit" disabled>確認並下載</button>
   <span class="hint">先修正上面的錯誤列才能匯出。</span>

@@ -45,7 +45,7 @@
     <div class="headctl">
       {% if panel.choices %}
       {# 跟週表的「顯示」同一個做法：換欄位只重畫這一張卡 #}
-      <label class="showpick">顯示
+      <label class="showpick">{{ panel.pick }}
         <select data-show>
           {% for value, text in panel.choices %}
           <option value="{{ value }}" {% if value == panel.show %}selected{% endif %}>{{ text }}</option>
@@ -93,7 +93,7 @@
   {% with panel = panels.flows %}
   {{ panel_card(panel, "期間流量與剩餘金額",
      "上下兩格共用時間軸，剩餘金額不疊成第二條 Y 軸。",
-     [("c1", "入金"), ("c2", "出金"), ("cline", "MT扣帳"), ("cbal", "剩餘金額"), ("chatch", "尚未產生週表")], 12) }}
+     [("c1", "入金"), ("c2", "出金"), ("cline", "MT扣帳"), ("cbal", "剩餘金額")], 12) }}
   {% endwith %}
 
   {% with panel = panels.breakdown %}
@@ -112,6 +112,13 @@
   {{ panel_card(panel, "月度入出金對比",
      "期間內的每個月，預設整年。",
      [("c1", "入金"), ("c2", "出金")], 12) }}
+  {% endwith %}
+
+  {# 放最底下：它是拿來跟上面每一張圖對數字的，夾在圖中間會把圖推散 #}
+  {% with panel = panels.sheet %}
+  {{ panel_card(panel, "明細總表",
+     "上面每張圖的數字攤成一張表，一列一期。預設整年按月。",
+     [], 12) }}
   {% endwith %}
 
 </div>

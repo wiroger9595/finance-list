@@ -112,20 +112,16 @@
          卻按不動只會讓人一直試。
          期間也進 server 端算好的 href：filters.js 還沒載入就按得下去 #}
       {% set carried_qs = (period or {}) | urlencode %}
+      {# 一種匯出一顆按鈕。**格式不在這裡選** —— 原本按 Excel／CSV 拆成四顆，
+         那一對重複出現兩次，看起來像同一顆按鈕印了兩遍（使用者，2026-12-31）。
+         格式問的是「用什麼裝」，留到確認頁跟預覽擺在一起才答得有根據。 #}
       {% if export_path %}
-      <span class="export-group">
-        <a class="button" data-export href="{{ export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=xlsx">{{ export_label }} Excel</a>
-        <a class="button" data-export href="{{ export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=csv">{{ export_label }} CSV</a>
-      </span>
+      <a class="button" data-export href="{{ export_path }}{% if carried_qs %}?{{ carried_qs }}{% endif %}">{{ export_label }}</a>
       {% endif %}
-      {# 第二組匯出（週表的「表格原樣」給人核對用）。分成兩組並用次要樣式，
-         是因為會造成重複入帳的只有 CRM 那一組 —— 兩組長得一樣的話，誤按的
-         成本不對稱。 #}
+      {# 週表的「表格原樣」給人核對用。用次要樣式，是因為會造成重複入帳的
+         只有 CRM 那一組 —— 兩顆長得一樣的話，誤按的成本不對稱。 #}
       {% if table_export_path %}
-      <span class="export-group">
-        <a class="button subtle" data-export href="{{ table_export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=xlsx">匯出表格 Excel</a>
-        <a class="button subtle" data-export href="{{ table_export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=csv">匯出表格 CSV</a>
-      </span>
+      <a class="button subtle" data-export href="{{ table_export_path }}{% if carried_qs %}?{{ carried_qs }}{% endif %}">匯出表格</a>
       {% endif %}
     </span>
   </div>

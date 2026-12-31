@@ -15,6 +15,21 @@
   {% endfor %}
 </div>
 {% if panel.note %}<p class="hint warn">{{ panel.note }}</p>{% endif %}
+{% elif panel.name == 'sheet' %}
+{# 明細總表沒有圖，表格本身就是內容 —— 不包 details，開著就是要給人抄數字的。
+   捲動框與凍結表頭在 app.css 的 .sheet。 #}
+{% if panel.note %}<p class="hint">{{ panel.note }}</p>{% endif %}
+<div class="scroll sheet">
+  <table>
+    <thead><tr>{% for h in panel.headers %}<th{% if not loop.first %} class="num"{% endif %}>{{ h }}</th>{% endfor %}</tr></thead>
+    <tbody>
+      {% for row in panel.rows %}
+      <tr>{% for cell in row %}<td{% if not loop.first %} class="num{{ ' unknown' if cell == '—' }}"{% endif %}>{{ cell }}</td>{% endfor %}</tr>
+      {% endfor %}
+    </tbody>
+    <tfoot><tr>{% for cell in panel.total %}<td{% if not loop.first %} class="num{{ ' unknown' if cell == '—' }}"{% endif %}>{{ cell }}</td>{% endfor %}</tr></tfoot>
+  </table>
+</div>
 {% else %}
 {# SVG 是 app/charts.py 產的，不是使用者輸入；裡面的客戶姓名在那裡已經跳脫過 #}
 {{ panel.svg | safe }}

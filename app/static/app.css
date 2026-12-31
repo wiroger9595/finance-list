@@ -368,7 +368,6 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 .legend .c3 { background: var(--s3); } .legend .c4 { background: var(--s4); }
 .legend .cline { background: var(--s3); height: 3px; border-radius: 2px; }
 .legend .cnet, .legend .cbal { background: var(--ink); height: 3px; border-radius: 2px; }
-.legend .chatch { border: 1px solid var(--axis); background: transparent; }
 .legend .cgap { background: var(--s1); opacity: 0.3; }
 
 /* 換圖的過渡（stats.js 的 swap）。期間一改就硬換的話，舊圖瞬間消失、卡片高度
@@ -420,13 +419,24 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 .chart .rowlabel { fill: var(--ink); font-size: 12px; }
 .chart .rowlabel.muted, .chart .rowval.muted { fill: var(--muted); }
 .chart .rowval { fill: var(--ink); font-size: 11px; font-variant-numeric: tabular-nums; }
-.chart .hatchline { stroke: var(--axis); stroke-width: 1; }
-.chart .uncovered { opacity: 0.55; }
-.chart .uncovered-label { fill: var(--muted); font-size: 11px; }
 .chart [data-tip] { cursor: default; }
 .chart .tableview { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
 .chart .tableview summary { font-size: 12.5px; color: var(--muted); cursor: pointer; }
 .chart .tableview .scroll { margin-top: 8px; }
+
+/* 明細總表。列數多又要橫向捲，所以表頭與合計列都釘住 —— 捲到第 40 列時還要
+   記得第 8 欄是「實際發放」是不可能的，而合計是人最常回頭對的那一列。 */
+.sheet { max-height: 70vh; overflow: auto;
+  border: 1px solid var(--line); border-radius: 8px; }
+/* table 自己的 overflow:hidden（圓角用的）會變成 sticky 的捲動容器，而它不捲，
+   於是表頭看起來完全不黏。圓角與外框讓給外面那層 .sheet */
+.sheet > table { overflow: visible; border: 0; border-radius: 0; }
+.sheet thead th { position: sticky; top: 0; z-index: 2; }
+.sheet tfoot td { position: sticky; bottom: 0; z-index: 2; }
+/* 斑馬列：十一欄橫著掃的時候，沒有底色很容易看成上一列的數字 */
+.sheet tbody tr:nth-child(even) td { background: var(--bg); }
+/* 未知（週表還沒產到）不要跟數字一樣醒目，但也不能看起來像空白 */
+.sheet td.unknown { color: var(--muted); text-align: center; }
 
 /* 游標旁的數值。position: fixed 才不會被卡片的 overflow 裁掉 */
 #tip {

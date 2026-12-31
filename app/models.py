@@ -365,17 +365,21 @@ class Client(Base):
 class Contract(Base):
     """一張合約。
 
-    身分是「買入帳號 + 進場日期」—— 一個帳號會有多張合約（不同進場日、不同
-    金額、不同紅利日），所以帳號本身不是身分。
+    **總表的一列就是這裡的一列。** 不去重、不合併 —— 同一個帳號同一天可以有
+    好幾列（分批進場；入金列與出金列也共用那一天）。
 
-    來源是 Eda 的總表 —— 累積清單，每週在底部追加新簽的，舊列留著。
+    來源是 Eda 的總表 —— 累積清單，每週在底部追加新簽的，舊列留著。所以匯入
+    是全量重建而不是逐列比對（見 importing/writing.write_records）：檔案裡沒有
+    任何欄位組合能穩定識別一列，重匯時認不出「這列上次收過了」。
     """
 
     __tablename__ = "contract"
-    __table_args__ = (
-        UniqueConstraint("buy_account", "trade_date", name="uq_contract_identity"),
-    )
 
+    # 身分是 id，沒有任何欄位組合當自然鍵。曾經有過 uq_contract_identity
+    # (buy_account, trade_date)，2026-12-31 拿掉：Eda 的總表同一個帳號同一天
+    # 會有好幾列（分批進場，以及入金列與出金列共用那一天），372 列被擋成
+    # 350 張，21 列靜靜消失。檔案裡也找不到替代的自然鍵 —— 連
+    # (帳號, 進場日, 單號, 金額) 都還有三組重複。
     id: Mapped[int] = mapped_column(primary_key=True)
     buy_account: Mapped[str] = mapped_column(String(64), index=True)
     trade_date: Mapped[date] = mapped_column(Date, index=True)
@@ -460,9 +464,6 @@ class Contract(Base):
     lots: Mapped["ContractLots | None"] = relationship(
         back_populates="contract", cascade="all, delete-orphan", uselist=False
     )
-    payouts: Mapped[list["WeeklyPayout"]] = relationship(
-        back_populates="contract", cascade="all, delete-orphan"
-    )
     client: Mapped["Client | None"] = relationship(lazy="joined")
 
     @property
@@ -534,7 +535,7 @@ class BonusPeriod(Base):
     沒有一處讀它。表留著不做 migration：拔掉時它是 0 列，而 libsql 的 DDL
     不在交易裡，drop 到一半失敗的代價大於留一張空表。
 
-    要發的錢一律看 WeeklyPayout —— 系統自己從總表算出來的那一份。
+    要發的錢一律即時從總表算（app/weekly.py），不落地。
     """
 
     __tablename__ = "bonus_period"
@@ -575,102 +576,6 @@ class BonusPeriod(Base):
     export_file_name: Mapped[str | None] = mapped_column(String(128), index=True)
 
     contract: Mapped[Contract] = relationship(back_populates="periods")
-
-
-class WeeklyReport(Base):
-    """一次「產生這一期的週表」。
-
-    系統自己從總表算出來的那一份。（曾經有另一條線 bonus_period，是 Eda 的
-    週表工作表匯進來的，2026-12-30 拔掉。）
-
-    同一期可以有很多筆（每重算一次一筆），WeeklyPayout.report_id 指向最近一次。
-    """
-
-    __tablename__ = "weekly_report"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    period_start: Mapped[date] = mapped_column(Date, index=True)
-    period_end: Mapped[date] = mapped_column(Date)
-
-    # 算這一期時用的是哪一版規則。MT 扣帳係數與捨入在來源檔裡本來就不一致，
-    # 系統取了多數決的那一套；Eda 回覆後會有 v2，而已經發出去的那幾期必須
-    # 還能說出自己是用哪一版算的
-    rule_version: Mapped[str] = mapped_column(String(16))
-
-    generated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
-    generated_by: Mapped[str] = mapped_column(String(64))
-
-    line_count: Mapped[int] = mapped_column(Integer, default=0)
-    blocked_count: Mapped[int] = mapped_column(Integer, default=0)
-    # 小計合計（台幣 micros）。畫面要的數字，每次都重算一遍沒有意義
-    subtotal_twd: Mapped[int] = mapped_column(BigInteger, default=0)
-
-    # 因為「買入帳號 + 進場日」撞號而被合併掉的合約數（docs/eda-問題清單.md A0）。
-    # 合併掉的是不同的錢，所以這一期會少發 —— 數字為 0 之前，這份報表不能
-    # 當成「全部」看待，畫面與匯出確認頁都要把它講出來
-    collision_contracts: Mapped[int] = mapped_column(Integer, default=0)
-    collision_note: Mapped[str | None] = mapped_column(Text)
-
-    payouts: Mapped[list["WeeklyPayout"]] = relationship(back_populates="report")
-
-
-class WeeklyPayout(Base):
-    """這一期這張合約要發的錢（系統算的）。
-
-    身分跟 bonus_period 同構，是刻意的：對帳就是一個 join。
-
-    **id 必須穩定。** export_line.source_id 是整數，「這筆錢出過沒」靠它問。
-    重算若是刪掉重建一批新列，已匯出的那些會回到「尚未匯出」，操作者照提示
-    用「只匯沒出過的」再匯一次，同一筆錢就上傳 CRM 兩次。所以重算是 upsert
-    同一列，不是新增一批。
-
-    **一張表裡有兩種幣別**：bonus / bonus_3pct / bonus_3pct_third / entry_cost /
-    subtotal 都乘過匯率，是台幣；mt_debit 沒乘匯率，是美元。見
-    app/weekly.py 的 TWD_FIELDS。
-    """
-
-    __tablename__ = "weekly_payout"
-    __table_args__ = (
-        UniqueConstraint("contract_id", "period_start", name="uq_weekly_payout"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    contract_id: Mapped[int] = mapped_column(
-        ForeignKey("contract.id", ondelete="CASCADE"), index=True
-    )
-    period_start: Mapped[date] = mapped_column(Date, index=True)
-    period_end: Mapped[date] = mapped_column(Date)
-
-    # bonus = 紅利區（紅利日落在本期）；perf3 = 業績 3% 區（進場滿 7 天落在本期）。
-    # 實測六期兩區互斥，所以它不進唯一鍵，只說明這一列為什麼會在這裡
-    section: Mapped[str] = mapped_column(String(16), index=True)
-    # 這一列實際發放的那一天。月底補發時它不等於紅利日號數（11 月沒有 31 號，
-    # 那幾列發在 11/30），所以不能從號數反推，要存
-    payout_date: Mapped[date] = mapped_column(Date, index=True)
-
-    bonus: Mapped[int | None] = mapped_column(BigInteger)
-    bonus_3pct: Mapped[int | None] = mapped_column(BigInteger)
-    bonus_3pct_third: Mapped[int | None] = mapped_column(BigInteger)
-    entry_cost: Mapped[int | None] = mapped_column(BigInteger)
-    subtotal: Mapped[int] = mapped_column(BigInteger)
-    mt_debit: Mapped[int | None] = mapped_column(BigInteger)
-
-    # 這一次實際用的匯率與係數。人工指定生效後它跟 contract.fx_rate 不同，
-    # 而發出去的錢是照這個算的 —— 不存就再也說不清當時是用什麼算的
-    used_fx_rate: Mapped[str] = mapped_column(String(32))
-    used_rate_coefficient: Mapped[str | None] = mapped_column(String(32))
-
-    report_id: Mapped[int] = mapped_column(ForeignKey("weekly_report.id"), index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
-
-    # 與 BonusPeriod 同一套語意：最近一次出現在哪一份匯出裡。「出過沒」要問
-    # ExportLine，這兩欄只是畫面上的快速顯示
-    export_code: Mapped[str | None] = mapped_column(String(32), index=True)
-    export_file_name: Mapped[str | None] = mapped_column(String(128), index=True)
-
-    contract: Mapped[Contract] = relationship(back_populates="payouts")
-    report: Mapped[WeeklyReport] = relationship(back_populates="payouts")
 
 
 class ExportRecord(Base):
@@ -735,14 +640,28 @@ class ExportLine(Base):
 
     __tablename__ = "export_line"
     __table_args__ = (
-        Index("ix_export_line_source", "source_kind", "source_id", "amount_field"),
+        Index("ix_export_line_source", "source_kind", "source_id",
+              "payout_date", "amount_field"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     export_code: Mapped[str] = mapped_column(String(32), index=True)
-    # period = bonus_period 的一列；contract = contract 的一列
+    # period = bonus_period 的一列（2026-12-30 停用）；contract = contract 的一列；
+    # weekly = 某一張合約在某一期的發放
     source_kind: Mapped[str] = mapped_column(String(16))
     source_id: Mapped[int] = mapped_column(Integer)
+    # weekly 專用：這筆錢是哪一天發的。
+    #
+    # 2026-12-31 之前這裡不需要日期，因為 source_id 指的是 weekly_payout 的一列，
+    # 那一列自己就帶著期別。快照拔掉之後發放改成即時算、沒有自己的 id，source_id
+    # 只能放合約 —— 而同一張合約每個月都發一次，不帶日期的話第一期匯出之後，
+    # 往後每一期都會被當成「已匯出」而被「只匯沒出過的」濾掉，錢就漏發了。
+    #
+    # 存發放日而不是期別起日：期間可以手動指定成跨月的長區間，那時同一張合約
+    # 在同一個區間裡會同時有紅利列與業績3% 列。兩者的發放日永遠不同（紅利要
+    # 進場滿一個月，業績是進場滿七天），所以 (合約, 發放日) 分得開，(合約,
+    # 期別) 分不開。
+    payout_date: Mapped[date | None] = mapped_column(Date)
     # 取的是哪個金額欄。總表匯出沒有金額欄的概念，是 NULL
     amount_field: Mapped[str | None] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

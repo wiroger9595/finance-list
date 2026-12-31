@@ -1,13 +1,14 @@
-"""產生、保存與比對週報表快照。
+"""週報表要用的資料。
 
 與 app/weekly.py 的分工跟 exports.py / exporting.py 同一套：那邊是純函式
-（算錢），這邊碰 DB（撈合約、upsert 快照、算碰撞警示）。不自己 commit ——
-呼叫端把產生與留痕放在同一個交易裡。
+（算錢），這邊碰 DB（撈合約、算碰撞警示）。
+
+**不落地。** 2026-12-31 拔掉 weekly_report / weekly_payout 兩張快照表，發放
+一律每次從總表算（使用者決定）—— 那兩張表記的東西總表上都有，而重算一份
+快照又會換掉一批 id，已匯出的那些錢就對不回去了。
 """
 
 from __future__ import annotations
-
-from collections.abc import Iterable
 
 from dataclasses import dataclass
 from datetime import date
@@ -16,15 +17,7 @@ from sqlalchemy.orm import Session
 
 from app import weekly
 from app.contracts import IDENTITY_FIELDS, contract_key
-from app.models import (
-    Contract,
-    ExportLine,
-    ExportRecord,
-    ImportBatch,
-    RawRecord,
-    WeeklyPayout,
-    WeeklyReport,
-)
+from app.models import Contract, ImportBatch, RawRecord
 
 # 產生器吃得到的欄位。只撈這幾欄而不是整個 Contract：產生器不認識資料庫，
 # 多撈的欄位只會讓「它到底用了什麼算」變模糊
@@ -34,12 +27,6 @@ SOURCE_FIELDS = (
     "fx_rate", "override_fx_rate", "rate_coefficient", "override_rate_coefficient",
     "bonus_days",
 )
-
-# 快照上每一期要比對的金額欄。與 weekly.PayoutLine 同名，upsert 直接照抄
-AMOUNT_FIELDS = (
-    "bonus", "bonus_3pct", "bonus_3pct_third", "entry_cost", "subtotal", "mt_debit",
-)
-
 
 @dataclass(frozen=True)
 class Collisions:
@@ -58,17 +45,6 @@ class Collisions:
     groups: list[str]
     shortfall_twd: int | None
     affected_rows: int = 0  # 其中有幾列本來該在這一期發
-
-
-@dataclass(frozen=True)
-class Change:
-    """重算後某一列的某個金額變了。"""
-
-    payout: WeeklyPayout
-    field: str
-    before: int | None
-    after: int | None
-    exported: bool
 
 
 def source_rows(session: Session) -> list[dict]:
@@ -158,141 +134,3 @@ def collisions(session: Session, *, period_start: date, period_end: date) -> Col
 
 def _subtotal(lines) -> int:
     return sum(line.subtotal for line in lines)
-
-
-def changes(session: Session, report: weekly.Report, *, exported_ids: set[int]) -> list[Change]:
-    """重算之後哪些列的金額會變，以及其中哪些已經匯出過。
-
-    已匯出又變了是最危險的一種：那筆錢可能已經上傳 CRM，快照悄悄改成新數字，
-    之後對帳就再也對不回去。所以寫入之前要先把這份清單給人看過。
-    """
-    existing = {
-        payout.contract_id: payout
-        for payout in session.scalars(
-            select(WeeklyPayout).where(WeeklyPayout.period_start == report.period_start)
-        )
-    }
-    out: list[Change] = []
-    for line in report.lines:
-        payout = existing.get(line.key)
-        if payout is None:
-            continue
-        for field in AMOUNT_FIELDS:
-            before, after = getattr(payout, field), getattr(line, field)
-            if (before or 0) != (after or 0):
-                out.append(Change(payout, field, before, after, payout.id in exported_ids))
-    return out
-
-
-def save(
-    session: Session,
-    report: weekly.Report,
-    *,
-    actor: str,
-    collision: Collisions,
-) -> WeeklyReport:
-    """把產生結果寫成快照。既有的列是 **update 不是重建** —— 見 WeeklyPayout 的說明。"""
-    record = WeeklyReport(
-        period_start=report.period_start,
-        period_end=report.period_end,
-        rule_version=report.rule_version,
-        generated_by=actor,
-        line_count=len(report.lines),
-        blocked_count=len(report.blocked),
-        subtotal_twd=_subtotal(report.lines),
-        # 存這一期少掉幾列，不是整份總表撞掉幾列 —— 這一欄是給
-        # periods.html 說「這一段的金額不完整」用的，它問的是這一期
-        collision_contracts=collision.affected_rows,
-        collision_note="；".join(collision.groups) or None,
-    )
-    session.add(record)
-    session.flush()
-
-    existing = {
-        payout.contract_id: payout
-        for payout in session.scalars(
-            select(WeeklyPayout).where(WeeklyPayout.period_start == report.period_start)
-        )
-    }
-    produced = set()
-    for line in report.lines:
-        payout = existing.get(line.key)
-        if payout is None:
-            payout = WeeklyPayout(contract_id=line.key, period_start=report.period_start)
-            session.add(payout)
-        payout.period_end = report.period_end
-        payout.section = line.section
-        payout.payout_date = line.payout_date
-        for field in AMOUNT_FIELDS:
-            setattr(payout, field, getattr(line, field))
-        payout.used_fx_rate = line.used_fx_rate
-        payout.used_rate_coefficient = line.used_rate_coefficient
-        payout.report_id = record.id
-        produced.add(line.key)
-
-    # 上一次算得出、這一次算不出來的列（例如匯率被改成非數字）要清掉，
-    # 不然畫面上會留著一筆再也沒有來源的錢
-    for contract_id, payout in existing.items():
-        if contract_id not in produced:
-            session.delete(payout)
-    return record
-
-
-def latest(session: Session, period_start: date) -> WeeklyReport | None:
-    return session.scalars(
-        select(WeeklyReport)
-        .where(WeeklyReport.period_start == period_start)
-        .order_by(WeeklyReport.generated_at.desc(), WeeklyReport.id.desc())
-        .limit(1)
-    ).first()
-
-
-def periods(session: Session) -> list[tuple[date, date]]:
-    """已經產生過的期間（起日, 迄日），新到舊。
-
-    迄日一起撈而不是拿起日 +6 推：期間可以手動指定起訖，不保證剛好是七天。
-    """
-    return list(
-        session.execute(
-            select(WeeklyReport.period_start, WeeklyReport.period_end).distinct()
-            .order_by(WeeklyReport.period_start.desc())
-        ).all()
-    )
-
-
-def by_ids(session: Session, report_ids: Iterable[int | None]) -> list[WeeklyReport]:
-    """畫面上那些列各自出自哪一份快照，新到舊。
-
-    從列反查而不是照期間撈：一段期間可能橫跨好幾份快照，而篩選之後畫面上
-    留下的可能只來自其中一份 —— 列出沒有任何一列在畫面上的那幾份只會讓人
-    去找找不到的列。
-    """
-    wanted = {rid for rid in report_ids if rid is not None}
-    if not wanted:
-        return []
-    return list(
-        session.scalars(
-            select(WeeklyReport)
-            .where(WeeklyReport.id.in_(wanted))
-            .order_by(WeeklyReport.period_start.desc())
-        ).all()
-    )
-
-
-def exported_payout_ids(session: Session, period_start: date) -> set[int]:
-    """這一期已經出現在某一份還沒作廢的匯出裡的快照列。
-
-    不分金額欄：重算保護問的是「這筆錢已經被帶出去過了嗎」，任何一欄出過都算。
-    """
-    return set(
-        session.scalars(
-            select(ExportLine.source_id)
-            .join(ExportRecord, ExportRecord.code == ExportLine.export_code)
-            .join(WeeklyPayout, WeeklyPayout.id == ExportLine.source_id)
-            .where(
-                ExportLine.source_kind == "weekly",
-                ExportRecord.status != "voided",
-                WeeklyPayout.period_start == period_start,
-            )
-        ).all()
-    )

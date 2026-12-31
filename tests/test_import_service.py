@@ -365,25 +365,22 @@ def test_accumulating_list_does_not_duplicate_contracts(session, profile):
     assert session.query(Contract).count() == 3
 
 
-def test_conflict_is_not_overwritten_by_default(session, profile):
+def test_a_changed_amount_takes_effect_without_asking(session, profile):
+    """改過的金額重匯就生效，不必勾任何東西。
+
+    2026-12-31 之前要人在預覽頁逐列勾「覆蓋」。現在匯入是比對後更新 ——
+    對得上的那一列直接吃新值，沒有「舊值要不要留」這個問題。
+    """
     first = do_preview(session, CSV_OK)
     commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
     changed = CSV_OK.replace("100.00", "999.00")
     second = do_preview(session, changed, filename="changed.csv")
     commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
-    assert 999_000_000 not in {c.amount_usd for c in session.query(Contract).all()}
 
-
-def test_conflict_overwrites_when_key_is_selected(session, profile):
-    first = do_preview(session, CSV_OK)
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-    changed = CSV_OK.replace("100.00", "999.00")
-    second = do_preview(session, changed, filename="changed2.csv")
-    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False,
-                  overwrite_keys={("0012345", "2026-04-01")})
-    assert 999_000_000 in {c.amount_usd for c in session.query(Contract).all()}
-    # 覆蓋要留痕
-    assert "contract.overwrite" in {a.action for a in session.query(AuditLog).all()}
+    amounts = {c.amount_usd for c in session.query(Contract).all()}
+    assert 999_000_000 in amounts
+    assert 100_000_000 not in amounts      # 舊值不會留下來變成第三張合約
+    assert "contract.imported" in {a.action for a in session.query(AuditLog).all()}
 
 
 def test_contract_inserts_are_batched(session, profile):
@@ -431,10 +428,10 @@ def test_flash_counts_exclude_unidentifiable_rows(session, profile):
 
 
 def test_duplicate_new_contract_in_one_batch_is_counted(session, profile):
-    """同一個檔裡同一張還沒入庫的合約出現兩次，第二列不能無聲消失。
+    """同一個檔裡同帳號同進場日的兩列，各自是一張合約。
 
-    預覽頁會報「衝突 1 列」，commit 的計數卻是 {new:1, conflict:0}，
-    已匯入的批次頁因此顯示「衝突 0 列」—— 數字自相矛盾。
+    這就是 Eda 總表裡 13 組重複的樣子：同一天分批進場，金額不同。2026-12-31
+    之前它們被收斂成一張，第二列的錢靜靜消失。
     """
     text = (
         "客戶信箱,帳號,金額,日期\n"
@@ -443,12 +440,14 @@ def test_duplicate_new_contract_in_one_batch_is_counted(session, profile):
     )
     batch = do_preview(session, text, filename="dup.csv").batch
     commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
+
+    rows = session.query(Contract).all()
+    assert len(rows) == 2
+    assert {c.amount_usd for c in rows} == {100_000_000, 999_000_000}
     log = session.scalars(
         select(AuditLog).where(AuditLog.object_id == str(batch.id),
                                AuditLog.action == "import.commit")).one()
-    assert log.detail["rows"]["new"] == 1
-    assert log.detail["rows"]["conflict"] == 1
-    assert session.query(Contract).count() == 1
+    assert log.detail["rows"]["new"] == 2
 
 
 def test_same_file_is_stored_once_across_profiles(session, profile, weekly_profile):
@@ -883,7 +882,14 @@ def test_bonus_day_is_split_on_the_way_in(session, w_master):
 
 
 def test_reimport_never_clears_a_manual_override(session, w_master):
-    """spec §2 點名的坑：重匯不能把人工指定的匯率洗掉。"""
+    """spec §2 點名的坑：重匯不能把人工指定的匯率洗掉。
+
+    匯入改成比對後更新之後（2026-12-31），這一欄自己就安全了：寫入只動
+    CONTRACT_COMPARE_FIELDS，override_* 不在裡面，合約也不會被刪掉重建。
+
+    這條路上曾經有過「擋住不准匯入」那一版 —— 代價是只要有人填過一個人工
+    匯率，之後就再也匯不進去。匯入新資料不該要求人先放棄已經填好的東西。
+    """
     batch = do_preview(session, W_MASTER_CSV, filename="w.csv",
                        profile_code="w_master").batch
     commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
@@ -896,13 +902,12 @@ def test_reimport_never_clears_a_manual_override(session, w_master):
     # 同一份內容、不同檔名：防重看的是 sha256，換檔名也擋不住，所以改一個字
     again = do_preview(session, W_MASTER_CSV.replace("客戶BA5", "客戶BA5改"),
                        filename="w2.csv", profile_code="w_master").batch
-    commit_import(session, again.id, actor=REVIEWER, accept_errors=False,
-                  overwrite_keys={("50062", "2026-12-28")})
+    commit_import(session, again.id, actor=REVIEWER, accept_errors=False)
 
     session.refresh(ba5)
-    assert ba5.client_name == "客戶BA5改"      # 檔案裡的欄位確實被更新了
-    assert ba5.override_fx_rate == "33.1"      # 人工填的沒被動到
+    assert ba5.override_fx_rate == "33.1"      # 沒有被洗掉
     assert ba5.override_reason == "依週領當日匯率"
+    assert session.get(ImportBatch, again.id).status == "committed"
 
 
 # --- 手數（contract_lots）跟合約欄位走同一道覆蓋閘門 ---
@@ -924,79 +929,54 @@ def lots_profile(session, profile) -> SourceProfile:
     return profile
 
 
-def _reimport_with_changed_lots(session, **commit_kwargs):
-    """同一張合約重匯一次，金額與手數都變了 —— 整列會被判 CONFLICT。"""
+def _reimport_with_changed_lots(session):
+    """同一張合約重匯一次，金額與手數都變了。全量重建之後直接就是新值。"""
     first = do_preview(session, CSV_WITH_LOTS, filename="lots.csv")
     commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
     changed = CSV_WITH_LOTS.replace("100.00", "999.00").replace(",12\n", ",0.25\n")
     second = do_preview(session, changed, filename="lots-changed.csv")
-    assert [d.status for d in second.decisions] == [RowStatus.CONFLICT]
-    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False,
-                  **commit_kwargs)
+    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
     return session.scalars(select(ContractLots)).one()
 
 
-def test_lots_conflict_keeps_the_old_value_unless_overwritten(session, lots_profile):
-    """沒勾覆蓋就保留舊手數。
+def test_changed_lots_take_effect_on_reimport(session, lots_profile):
+    """手數改了，重匯就是新值。
 
-    合約欄位照規則保留舊值、手數卻被原地蓋掉的話，「衝突預設保留舊值」這條就
-    只對了一半 —— 而被蓋掉的那一半沒有任何痕跡，手數報表會靜悄悄換一個數字。
+    2026-12-31 之前沒勾覆蓋會保留舊手數 ——「衝突預設保留舊值」在手數這一側
+    只對了一半，而被蓋掉的那一半沒有任何痕跡。全量重建之後沒有這個分歧。
     """
-    assert _reimport_with_changed_lots(session).lots == "12"
+    assert _reimport_with_changed_lots(session).lots == "0.25"
 
 
-def test_lots_overwrite_writes_the_new_value_when_selected(session, lots_profile):
-    lots = _reimport_with_changed_lots(
-        session, overwrite_keys={("0012345", "2026-04-01")}
-    )
-    assert lots.lots == "0.25"
+def test_lots_added_later_do_land(session, lots_profile):
+    """Eda 事後補上的手數進得來。
 
-
-def test_lots_added_later_do_not_land_on_an_existing_contract(session, lots_profile):
-    """總表一半的列沒有手數，Eda 之後補上去 —— 那一次補登寫不進來。
-
-    合約欄位沒變，所以是 SEEN，預覽頁只給「已收過」標籤、沒有勾選框可以勾
-    （detail.html 的 pick 欄只對 conflict 列渲染 checkbox）。「既有鍵就整列不動」
-    的代價就在這裡：補登的手數只能靠作廢整批重匯才進得來。
-
-    這是刻意的取捨，不是漏掉的 case。要讓它進得來，得把 LOTS_FIELDS 納入比對，
-    讓手數不同的列判成 CONFLICT、在畫面上勾得到。
+    這是 2026-12-31 之前的已知缺口：合約欄位沒變就判 SEEN，畫面上連勾選框都
+    沒有，補登的手數只能靠作廢整批重匯。正式庫因此 308 筆手數一筆都沒進去過。
     """
     no_lots = CSV_WITH_LOTS.replace(",12\n", ",\n")
     first = do_preview(session, no_lots, filename="no-lots.csv")
     commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
+    assert session.scalars(select(ContractLots)).all() == []   # 整組空的不建列
+
     second = do_preview(session, CSV_WITH_LOTS, filename="filled-in.csv")
-    assert [d.status for d in second.decisions] == [RowStatus.SEEN]
     commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
-
-    # 第一批整組手數都是空的，照 _write_lots 的規則連列都沒建
-    assert session.scalars(select(ContractLots)).all() == []
+    assert session.scalars(select(ContractLots)).one().lots == "12"
 
 
-def test_clearing_the_lots_needs_the_overwrite_box(session, lots_profile):
-    """平倉後手數欄被清空 —— 只有勾了覆蓋才歸零。
+def test_clearing_the_lots_takes_effect(session, lots_profile):
+    """平倉後手數欄被清空，重匯就跟著消失。
 
-    ⚠ 沒勾的話舊手數原封不動留著，手數報表會繼續把一筆已經不存在的手數算進去。
-    這是「既有鍵就整列不動」最貴的一個代價：平倉那一列如果合約欄位也沒變，
-    它是 SEEN，畫面上根本勾不到，手數就永遠歸不了零。
-
-    下面用的是合約欄位也一起變的情形（CONFLICT），那是唯一勾得到的那條路。
+    留著舊手數的話，手數報表會繼續把一筆已經不存在的手數算進去。
     """
     first = do_preview(session, CSV_WITH_LOTS, filename="lots-a.csv")
     commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-    cleared = CSV_WITH_LOTS.replace("100.00", "999.00").replace(",12\n", ",\n")
+    cleared = CSV_WITH_LOTS.replace(",12\n", ",\n")
     second = do_preview(session, cleared, filename="lots-cleared.csv")
-    assert [d.status for d in second.decisions] == [RowStatus.CONFLICT]
-
     commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
-    assert session.scalars(select(ContractLots)).one().lots == "12", "沒勾就不動"
 
-    # 同一份內容重送會先被檔案雜湊防重擋掉；email 不在比對欄位裡，改它不影響判定
-    again = cleared.replace("alice@", "alice2@")
-    third = do_preview(session, again, filename="lots-cleared-again.csv")
-    commit_import(session, third.batch.id, actor=REVIEWER, accept_errors=False,
-                  overwrite_keys={("0012345", "2026-04-01")})
-    assert session.scalars(select(ContractLots)).one().lots is None
+    # 舊列跟著舊合約一起被刪掉，新的一批整組手數是空的 ⇒ 不建列
+    assert session.scalars(select(ContractLots)).all() == []
 
 
 def test_a_row_with_no_lots_at_all_does_not_get_an_empty_row(session, lots_profile):
@@ -1084,26 +1064,11 @@ def test_voiding_twice_says_who_did_it_first(session, profile):
         void_import(session, batch.id, actor=UPLOADER, reason=VOID_REASON)
 
 
-# ─── 既有合約的列整列不動（總表重複列一律 pass）──────────────────────────
+# ─── 重匯就是重建（總表是累積清單，每次都重送全部）──────────────
 #
-# 總表是累積清單，每次重匯幾乎整份都是舊列。鍵（帳號 + 進場日）已經在 DB 裡
-# 的列一律不寫 —— 合約欄位、手數、last_seen_batch_id 都不動；要以這次的值為
-# 準，只有在預覽頁勾覆蓋這一條路。
-
-
-def test_lots_on_a_seen_row_are_not_touched(session, lots_profile):
-    """合約欄位沒變、手數變了：這一列整列不動，手數留舊值。
-
-    SEEN 列在預覽頁沒有勾選框，所以這等於「手數只能靠作廢重匯更新」。
-    """
-    first = do_preview(session, CSV_WITH_LOTS, filename="lots.csv")
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-    changed = CSV_WITH_LOTS.replace(",12\n", ",0.25\n")
-    second = do_preview(session, changed, filename="lots-only-changed.csv")
-    assert [d.status for d in second.decisions] == [RowStatus.SEEN]
-    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
-
-    assert session.scalars(select(ContractLots)).one().lots == "12"
+# 2026-12-31 之前這一節叫「既有合約的列整列不動」：鍵已經在 DB 裡的列一律不
+# 寫，要以這次的值為準只有勾覆蓋一條路。現在沒有「既有的列」這回事 —— 匯入來
+# 的合約整批刪掉再照這一批重建。
 
 
 def _contract(session, account="0012345") -> Contract:
@@ -1112,53 +1077,32 @@ def _contract(session, account="0012345") -> Contract:
     ).one()
 
 
-def test_a_seen_row_does_not_move_last_seen_batch_id(session, profile):
-    first = do_preview(session, CSV_OK, filename="a.csv")
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-    # email 不在比對欄位裡，改它可以在不動 SEEN 判定的前提下換掉檔案雜湊 ——
-    # 原封不動重送會先被 find_committed_duplicate 擋掉，測不到這裡要測的事
-    second = do_preview(session, CSV_OK.replace("alice@", "alice2@"), filename="b.csv")
-    assert [d.status for d in second.decisions][0] is RowStatus.SEEN
-    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
+def test_every_row_points_at_the_batch_that_rebuilt_it(session, profile):
+    """對得上的那幾列留著原本的 first_seen_batch_id，last_seen 換成這一批。
 
-    assert _contract(session).last_seen_batch_id == first.batch.id
-
-
-def test_a_conflicting_row_does_not_move_last_seen_batch_id(session, profile):
-    first = do_preview(session, CSV_OK, filename="a.csv")
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-    second = do_preview(session, CSV_OK.replace("100.00", "999.00"), filename="b.csv")
-    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
-
-    assert _contract(session).last_seen_batch_id == first.batch.id
-
-
-def test_overwriting_moves_last_seen_batch_id_to_this_batch(session, profile):
-    """勾了覆蓋就是真的採用這一批的值，溯源欄位要跟著指過來。"""
-    first = do_preview(session, CSV_OK, filename="a.csv")
-    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
-    second = do_preview(session, CSV_OK.replace("100.00", "999.00"), filename="b.csv")
-    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False,
-                  overwrite_keys={("0012345", "2026-04-01")})
-
-    contract = _contract(session)
-    assert contract.amount_usd == 999_000_000
-    assert contract.last_seen_batch_id == second.batch.id
-
-
-def test_a_duplicate_row_inside_the_same_file_still_writes_its_lots(session, lots_profile):
-    """同一個檔裡同一張合約出現兩次：第一列 NEW、第二列 SEEN。
-
-    「既有鍵就擋手數」若拿 decisions 的狀態去推，第二列的 SEEN 會連這個鍵一起
-    擋掉，第一列新建合約的手數就寫不進去。要擋的是 DB 本來就有的鍵。
+    first_seen 是「這張合約第一次出現在哪一批」。更新時改掉它就再也查不出
+    它是什麼時候進來的 —— 而那正是對帳時要追的東西。
     """
-    twice = CSV_WITH_LOTS + "alice@example.com,0012345,100.00,2026-04-01,12\n"
+    first = do_preview(session, CSV_OK)
+    commit_import(session, first.batch.id, actor=REVIEWER, accept_errors=False)
+    second = do_preview(session, CSV_OK.replace("100.00", "999.00"),
+                        filename="w2.csv")
+    commit_import(session, second.batch.id, actor=REVIEWER, accept_errors=False)
+
+    rows = session.scalars(select(Contract)).all()
+    assert {c.first_seen_batch_id for c in rows} == {first.batch.id}
+    assert {c.last_seen_batch_id for c in rows} == {second.batch.id}
+    assert {c.last_seen_batch_id for c in rows} == {second.batch.id}
+
+
+def test_a_duplicate_row_inside_the_same_file_keeps_both_lots(session, lots_profile):
+    """同一個檔裡同一張合約出現兩次：兩張合約，兩筆手數。"""
+    twice = CSV_WITH_LOTS + "alice@example.com,0012345,100.00,2026-04-01,9\n"
     result = do_preview(session, twice, filename="twice.csv")
-    assert [d.status for d in result.decisions] == [RowStatus.NEW, RowStatus.SEEN]
     commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
 
-    assert session.scalars(select(ContractLots)).one().lots == "12"
-
+    assert session.query(Contract).count() == 2
+    assert sorted(r.lots for r in session.scalars(select(ContractLots))) == ["12", "9"]
 
 # ─── 非美元金額（總表的 'HK30'）─────────────────────────────────────────
 

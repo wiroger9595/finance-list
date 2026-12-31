@@ -4,17 +4,11 @@
 {% block content %}
 <h1>週表</h1>
 <p class="hint">
-  系統從總表算出來的發放，一列是「合約 + 發放日」。篩選列第一個「發放日」決定看哪一段 ——
+  系統從總表算出來的發放，一列是「合約 + 發放日」。<strong>每次開頁都重算</strong>，
+  不存快照 —— 總表改了，這裡就跟著變。篩選列第一個「發放日」決定看哪一段，
   填的是發放日，不一定要剛好是一期的頭尾。
 </p>
 
-{# 試算狀態照樣給匯出。原本這裡是 `None if estimated else export_path`，理由
-   寫「沒定案的數字流出去對不回快照」—— 但定案與匯出早就合併了（2026-12-29）：
-   CRM 匯出按下確認會先 _finalise 這一期再產檔，所以檔案一定對得回一份快照。
-   擋著只是把人卡在一個沒有按鈕可以解的狀態。
-
-   表格匯出則不定案：那是給人核對的報表，不該因為有人想看一眼就把一期凍起來。
-   數字是試算的這件事，確認頁上會標明。 #}
 {{ filter_bar(fields, values, errors, options, export_path,
               amount_fields,
               period={'period': weekly_period, 'period_end': weekly_period_end},
@@ -37,7 +31,7 @@
   金額是空的或 0 的列不會出現在檔案裡。
 </p>
 <p class="hint">
-  <strong>幣別</strong>：小計、紅利、3%/3、業績3%、進場耗損在快照上是<strong>台幣</strong>，
+  <strong>幣別</strong>：小計、紅利、3%/3、業績3%、進場耗損算出來是<strong>台幣</strong>，
   出檔前一律用那一列自己的匯率換回美元 —— CRM 的 amount 欄沒有幣別，台幣數字直接送就是差 31 倍入帳。
   MT扣帳本來就是美元，不換。換不回來的列會擋下整批，不會只是跳過。
 </p>

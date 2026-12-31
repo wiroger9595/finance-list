@@ -7,17 +7,16 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import RedirectResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.auth import DbSession, require_perm
-from app.contracts import IDENTITY_FIELDS, RowStatus
+from app.contracts import IDENTITY_FIELDS
 from app.importing.mapper import SPLIT_FIELD_LABELS, SPLIT_TRANSFORMS
 from app.importing.parser import ParserError, parse_file
 from app.importing.service import (
     PREVIEW_DISPLAY_LIMIT,
     apply_mapping,
     begin_import,
-    classify_for,
     default_pairs,
     discard_import,
     void_import,
@@ -27,6 +26,7 @@ from app.importing.service import (
 )
 from app.models import (
     AuditLog,
+    Contract,
     ImportBatch,
     ImportError as ImportErrorRow,
     ImportFile,
@@ -291,7 +291,6 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
                 if value is not None:
                     tolerated.append((record.source_row_number, label, str(value)))
 
-    by_row: dict[int, object] = {}
     if batch.status == "committed":
         # 已匯入的批次不重算：重算是拿「現在的資料」比，結果會是「新增 0 列」，
         # 看起來像什麼都沒收進去。要顯示的是 commit 當下真正寫進去的計數。
@@ -302,22 +301,21 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
         )
         counts = dict((log.detail or {}).get("rows") or {}) if log else {}
     else:
-        # 狀態涵蓋這批全部的列，不只畫面上畫出來的那幾列 —— 否則「已收過 N 列」
-        # 這個數字是錯的，而且錯得安靜
-        all_records = session.scalars(
-            select(RawRecord)
-            .where(RawRecord.batch_id == batch_id)
-            .order_by(RawRecord.source_row_number)
-        ).all()
-        decisions = classify_for(
-            session,
-            [{"source_row_number": r.source_row_number, "normalized": r.normalized}
-             for r in all_records],
-        )
-        by_row = {d.row_number: d for d in decisions}
-        counts = {status.value: 0 for status in RowStatus}
-        for d in decisions:
-            counts[d.status.value] += 1
+        # 還沒匯入：講這批會做什麼。匯入是「比對後更新」（見 writing.write_records），
+        # 所以要講的是「這批有幾列、現有幾列、人工建檔的不受影響」。逐列到底是
+        # 新增還是更新，要等 commit 當下用同一組身分鍵算才準 —— 預覽到 commit
+        # 之間現有資料可能已經被別批改過。
+        counts = {
+            "writes": batch.ok_rows,
+            "existing": session.scalar(
+                select(func.count()).select_from(Contract)
+                .where(Contract.first_seen_batch_id.is_not(None))
+            ),
+            "manual": session.scalar(
+                select(func.count()).select_from(Contract)
+                .where(Contract.first_seen_batch_id.is_(None))
+            ),
+        }
 
     return render(
         request,
@@ -328,16 +326,8 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
             "fields": fields,
             "money_fields": money_fields,
             "records": records,
-            "decisions": by_row,
             "tolerated": tolerated,
             "counts": counts,
-            # 衝突列的勾選框只畫在顯示得出來的那幾列上；超出上限的勾不到，
-            # 不講出來操作者會以為自己已經處理完了
-            "conflicts_shown": sum(
-                1 for rec in records
-                if (d := by_row.get(rec.source_row_number)) is not None
-                and d.status is RowStatus.CONFLICT
-            ),
             "errors": errors,
             "errors_truncated": batch.error_rows > len(errors),
             "preview_limit": PREVIEW_DISPLAY_LIMIT,
@@ -353,14 +343,7 @@ async def commit(
     user: Annotated[User, Depends(require_perm("import.commit"))],
     batch_id: int,
     accept_errors: Annotated[str | None, Form()] = None,
-    overwrite: Annotated[list[str], Form()] = [],
 ):
-    # 勾選框的值是用 @ 接起來的合約身分「帳號@進場日」
-    overwrite_keys = {
-        tuple(parts)
-        for item in overwrite
-        if len(parts := item.split("@")) == 2 and all(parts)
-    }
     try:
         batch = commit_import(
             session,
@@ -368,7 +351,6 @@ async def commit(
             actor=user.username,
             actor_role=user.role,
             accept_errors=accept_errors is not None,
-            overwrite_keys=overwrite_keys,
         )
     except ImportRejected as exc:
         flash(request, str(exc), "error")

@@ -3,11 +3,13 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
 
+import re
+
 import pytest
 from sqlalchemy import func, select
 
 from app.models import (
-    Contract, ImportBatch, SourceProfile, WeeklyPayout, WeeklyReport,
+    Contract, ImportBatch, SourceProfile,
 )
 
 
@@ -52,10 +54,11 @@ def download(client, **params):
 
 @pytest.fixture
 def data(session):
-    """兩張合約，三列發放，橫跨兩份快照。
+    """兩張合約。發放不落地，由 weekly.generate 當場算（2026-12-31 拔掉快照）。
 
-    金額刻意用台幣的量級（小計六萬多塊），因為快照上那幾欄本來就是台幣 ——
-    匯出時會用 used_fx_rate 換回美元，用美元的量級擺進來會看不出換算有沒有做。
+    22168 落在紅利區（紅利日 22 號 → 12/22，進場超過一個月），22501 落在
+    業績 3% 區（12/08 進場 → 12/15 滿七天）。兩區各一列，而且只有紅利區那列
+    有 MT 扣帳 —— 業績區那兩格來源檔本來就是空的。
     """
     session.add(SourceProfile(code="w", name="W", file_kind="xlsm", header_row=1))
     # 先落地：ImportBatch 與 SourceProfile 之間沒有 ORM relationship，只有 FK 欄位，
@@ -66,42 +69,16 @@ def data(session):
     session.add(batch)
     session.flush()
 
-    a = Contract(buy_account="22168", trade_date=date(2026, 12, 21), sell_account="22169",
+    a = Contract(buy_account="22168", trade_date=date(2026, 10, 21), sell_account="22169",
                  client_name="素", amount_usd=100_000_000_000, bonus_day_of_month=22,
-                 fx_rate="32.19")
-    b = Contract(buy_account="22501", trade_date=date(2026, 11, 13), sell_account="22502",
+                 fx_rate="32.19", rate_coefficient="20", bonus_days=30)
+    # 12/08 進場 → 12/15 滿七天，落在業績 3% 區（那一區沒有 MT 扣帳）
+    b = Contract(buy_account="22501", trade_date=date(2026, 12, 8), sell_account="22502",
                  client_name="憶3", amount_usd=20_000_000_000, bonus_day_of_month=14,
-                 fx_rate="31.74")
+                 fx_rate="31.74", rate_coefficient="20", bonus_days=30)
     session.add_all([a, b])
     session.flush()
 
-    # 兩份快照。沒帶期間時畫面停在本期（見 SPAN），兩份都不會自己出現
-    older = WeeklyReport(period_start=date(2026, 12, 12), period_end=date(2026, 12, 18),
-                         rule_version="v1", generated_by="robert", line_count=2,
-                         subtotal_twd=79_054_000_000)
-    newer = WeeklyReport(period_start=date(2026, 12, 19), period_end=date(2026, 12, 25),
-                         rule_version="v1", generated_by="robert", line_count=1,
-                         subtotal_twd=65_000_000_000)
-    session.add_all([older, newer])
-    session.flush()
-    session.add_all([
-        WeeklyPayout(contract_id=a.id, report_id=older.id,
-                     period_start=date(2026, 12, 12), period_end=date(2026, 12, 18),
-                     section="bonus", payout_date=date(2026, 12, 14),
-                     bonus=98_865_000_000, subtotal=65_910_000_000,
-                     used_fx_rate="32.19", used_rate_coefficient="20"),
-        WeeklyPayout(contract_id=b.id, report_id=older.id,
-                     period_start=date(2026, 12, 12), period_end=date(2026, 12, 18),
-                     section="bonus", payout_date=date(2026, 12, 14),
-                     bonus=19_716_000_000, subtotal=13_144_000_000,
-                     mt_debit=600_000_000,
-                     used_fx_rate="31.74", used_rate_coefficient="20"),
-        WeeklyPayout(contract_id=a.id, report_id=newer.id,
-                     period_start=date(2026, 12, 19), period_end=date(2026, 12, 25),
-                     section="bonus", payout_date=date(2026, 12, 22),
-                     bonus=98_000_000_000, subtotal=65_000_000_000,
-                     used_fx_rate="32.19", used_rate_coefficient="20"),
-    ])
     session.commit()
     return batch
 
@@ -153,7 +130,7 @@ def test_periods_page_lists_payouts_with_contract_details(client, user, data):
     # 期間發放要看得到它屬於哪張合約
     assert "22168" in page.text and "素" in page.text
     assert "2026-12-12" in page.text
-    assert "600.00" in page.text  # MT扣帳
+    assert "3000.00" in page.text  # MT扣帳
 
 
 def test_periods_can_be_filtered_by_period(client, user, data):
@@ -164,10 +141,11 @@ def test_periods_can_be_filtered_by_period(client, user, data):
     assert "22501" not in rows_of(page.text)
 
 
-def test_periods_offers_every_period_as_an_option(client, user, data):
+def test_periods_shows_the_chosen_span(client, user, data):
+    """期間就是篩選列那兩個日期 —— 沒有「已產生過的期間」清單了。"""
     login(client)
     page = client.get(PERIODS)
-    assert "2026-12-12" in page.text and "2026-12-19" in page.text
+    assert "2026-12-12" in page.text and "2026-12-25" in page.text
 
 
 def test_empty_pages_say_so(client, user):
@@ -207,7 +185,7 @@ def test_periods_export_is_crm_format(client, user, data):
     # note 帶期間與金額欄名，審核的人才知道這筆是哪一期的什麼錢
     # 列的順序是發放日，所以第一列是 12-14 那一期的；金額是台幣小計 65910
     # 用那一列的匯率 32.19 換回來的美元，不是台幣數字
-    assert lines[1] == "credit,trading,,22168,2047.53,profit,2026-12-12~2026-12-18 小計"
+    assert lines[1] == "credit,trading,,22168,2000.00,profit,2026-12-12~2026-12-25 小計"
     # 檔名帶日期與時分秒，對得回 /exports 那一筆
     import re
     assert re.search(r'filename="crm-\d{8}-\d{6}-\d{3}\.csv"',
@@ -272,7 +250,7 @@ def test_export_shows_up_in_the_export_log(client, user, data):
     page = client.get("/exports").text
     assert file_name in page
     assert "CRM 出入金" in page
-    assert "4480.91" in page         # 三列小計換成美元加起來
+    assert "2570.00" in page         # 兩列小計換成美元加起來
 
 
 def test_filter_by_export_status(client, user, data):
@@ -282,15 +260,16 @@ def test_filter_by_export_status(client, user, data):
     仍然是尚未匯出 —— 那是兩筆不同的錢。
     """
     login(client)
-    download(client, format="csv", amount_field="mt_debit")   # 只有一列有 MT 扣帳
+    # 只有紅利區那一列（22168）有 MT 扣帳
+    download(client, format="csv", amount_field="mt_debit")
 
     not_yet = rows_of(client.get(f"{PERIODS}&exported=no&amount_field=mt_debit").text)
-    assert "22501" not in not_yet       # 那列的 MT 扣帳出過了，被篩掉
-    assert "22168" in not_yet
+    assert "22168" not in not_yet       # 那列的 MT 扣帳出過了，被篩掉
+    assert "22501" in not_yet
 
     already = rows_of(client.get(f"{PERIODS}&exported=yes&amount_field=mt_debit").text)
-    assert "22501" in already
-    assert "22168" not in already
+    assert "22168" in already
+    assert "22501" not in already
 
     # 換成小計：MT 扣帳出過不代表小計出過，一列都不該被篩掉
     by_subtotal = rows_of(client.get(f"{PERIODS}&exported=no&amount_field=subtotal").text)
@@ -302,17 +281,19 @@ def test_filter_by_export_status(client, user, data):
 def test_export_skips_rows_that_already_went_out(client, user, data, session):
     """帶著 exported=no 匯出，出過的那些不會再出現在檔裡。"""
 
+    from app.models import ExportLine
+
     login(client)
-    first = download(client, format="csv")              # 三列小計全出
-    assert len(first.content.decode("utf-8").strip().splitlines()) == 1 + 3
+    first = download(client, format="csv")              # 兩列小計全出
+    assert len(first.content.decode("utf-8").strip().splitlines()) == 1 + 2
 
     # 再匯一次，這次排除出過的 —— 一列都不該剩
     again = download(client, format="csv", exported="no")
     assert again.status_code == 303                     # 沒有東西可匯，導回去
 
     session.expire_all()
-    stamps = {p.export_file_name for p in session.scalars(select(WeeklyPayout)).all()}
-    assert len(stamps) == 1                             # 沒有人被第二份檔蓋過章
+    codes = {line.export_code for line in session.scalars(select(ExportLine))}
+    assert len(codes) == 1                              # 沒有第二份檔記到同一批錢
 
 
 def test_preview_offers_a_one_click_exclude(client, user, data):
@@ -383,13 +364,13 @@ def test_two_amount_fields_do_not_block_each_other(client, user, data, session):
     """
     login(client)
     first = download(client, format="csv", amount_field="subtotal")
-    assert len(first.content.decode("utf-8").strip().splitlines()) == 1 + 3
+    assert len(first.content.decode("utf-8").strip().splitlines()) == 1 + 2
 
     out = download(client, format="csv", amount_field="mt_debit", exported="no")
     assert out.status_code == 200
     rows = out.content.decode("utf-8").strip().splitlines()[1:]
     assert len(rows) == 1
-    assert "600.00" in rows[0]
+    assert "3000.00" in rows[0]
 
 
 def test_each_amount_field_keeps_its_own_export_record(client, user, data, session):
@@ -405,7 +386,7 @@ def test_each_amount_field_keeps_its_own_export_record(client, user, data, sessi
     by_field = {}
     for line in lines:
         by_field.setdefault(line.amount_field, []).append(line)
-    assert len(by_field["subtotal"]) == 3
+    assert len(by_field["subtotal"]) == 2
     assert len(by_field["mt_debit"]) == 1
     # 兩次匯出各有各的編號，都還查得到
     assert len({line.export_code for line in lines}) == 2
@@ -449,17 +430,19 @@ def test_total_is_net_not_gross(client, user, data, session):
     """一批有進有出時，毛額不是任何人在意的數字。"""
     from app.models import ExportRecord
 
-    row = session.scalars(select(WeeklyPayout).order_by(WeeklyPayout.id)).first()
-    row.subtotal = -5_000_000_000           # 這期是扣回
+    # 金額變負數 → 這一期是扣回（總表上的負數列）
+    row = session.scalars(
+        select(Contract).where(Contract.buy_account == "22501")
+    ).one()
+    row.amount_usd = -row.amount_usd
     session.commit()
 
     login(client)
     download(client, format="csv", amount_field="subtotal")
     session.expire_all()
     record = session.scalar(select(ExportRecord))
-    # 三列各自用自己的匯率換成美元再加總：
-    # -5000/32.19 + 13144/31.74 + 65000/32.19
-    assert record.total_micros == 2_278_047_580
+    # 兩列各自用自己的匯率換成美元再加總：2000 + (−570)
+    assert record.total_micros == 1_430_000_000
 
 
 def test_preview_writes_nothing(client, user, data, session):
@@ -474,13 +457,12 @@ def test_preview_writes_nothing(client, user, data, session):
     page = client.get(f"/periods/export?{urlencode(SPAN)}&format=csv")
     assert page.status_code == 200
     assert "確認並下載" in page.text
-    assert "4480.91" in page.text            # 總額先看得到（已換成美元）
+    assert "2570.00" in page.text            # 總額先看得到（已換成美元）
 
+    from app.models import ExportLine
     session.expire_all()
     assert session.scalars(select(ExportRecord)).all() == []
-    assert session.scalars(
-        select(WeeklyPayout).where(WeeklyPayout.export_file_name.is_not(None))
-    ).all() == []
+    assert session.scalars(select(ExportLine)).all() == []
     assert session.scalars(
         select(AuditLog).where(AuditLog.action == "export.create")
     ).all() == []
@@ -511,25 +493,27 @@ def test_preview_refuses_to_offer_the_button_when_rows_are_invalid(client, user,
     assert "<button type=\"submit\" disabled>" in page
 
 
-def test_exported_rows_get_stamped_with_the_file_name(client, user, data, session):
-    """匯出成功後，出現在檔裡的每一期都要記下自己在哪一份檔。"""
-    from app.models import ExportRecord
+def test_exported_rows_are_recorded_with_their_payout_date(client, user, data, session):
+    """匯出成功後，出現在檔裡的每一筆都要記下「哪一張合約、哪一天發的」。
+
+    2026-12-31 之前是在快照列上蓋章（export_file_name）。快照拔掉之後發放沒有
+    自己的主鍵，紀錄只剩 export_line 這一份。
+    """
+    from app.models import ExportLine, ExportRecord
 
     login(client)
     response = download(client, format="csv", amount_field="mt_debit")
     file_name = response.headers["content-disposition"].split('filename="')[1].rstrip('"')
 
     session.expire_all()
-    stamped = session.scalars(
-        select(WeeklyPayout).where(WeeklyPayout.export_file_name.is_not(None))
-    ).all()
-    # 只有一列有 MT 扣帳，所以只有那一列被蓋章
-    assert len(stamped) == 1
-    assert stamped[0].export_file_name == file_name
-    assert stamped[0].mt_debit == 600_000_000
+    lines = session.scalars(select(ExportLine)).all()
+    # 只有紅利區那一列有 MT 扣帳，業績區沒有
+    assert len(lines) == 1
+    assert lines[0].payout_date == date(2026, 12, 22)
+    assert lines[0].amount_field == "mt_debit"
     # 編號對得回 export_record，拿得到那次匯出的筆數、總額與確認狀態
     record = session.scalar(
-        select(ExportRecord).where(ExportRecord.code == stamped[0].export_code)
+        select(ExportRecord).where(ExportRecord.code == lines[0].export_code)
     )
     assert record.file_name == file_name
     assert record.row_count == 1
@@ -563,17 +547,16 @@ def test_preview_names_the_earlier_export(client, user, data, session):
 
 
 def test_rows_left_out_of_the_file_stay_unmarked(client, user, data, session):
-    """沒進到檔裡的列不能被蓋章，否則下次就以為它出過了。"""
+    """沒進到檔裡的列不能被記成出過，否則下次就以為它出過了。"""
+    from app.models import ExportLine
 
     login(client)
     download(client, format="csv", amount_field="mt_debit")
 
     session.expire_all()
-    unmarked = session.scalars(
-        select(WeeklyPayout).where(WeeklyPayout.export_file_name.is_(None))
-    ).all()
-    assert len(unmarked) == 2
-    assert all(p.mt_debit is None for p in unmarked)
+    recorded = {line.payout_date for line in session.scalars(select(ExportLine))}
+    # 業績區那一列沒有 MT 扣帳，所以沒進檔，也不該被記下來
+    assert date(2026, 12, 15) not in recorded
 
 
 def test_period_page_shows_which_rows_went_out(client, user, data):
@@ -583,7 +566,7 @@ def test_period_page_shows_which_rows_went_out(client, user, data):
     download(client, format="csv", amount_field="mt_debit")
     page = client.get(f"{PERIODS}&amount_field=mt_debit").text
     assert "crm-" in page            # 出過的那列顯示檔名
-    assert "尚未匯出" in page        # 另外兩列還是空的
+    assert "尚未匯出" in page        # 業績區那列還是空的
 
 
 def test_a_blocked_export_stamps_nothing(client, user, data, session):
@@ -593,13 +576,13 @@ def test_a_blocked_export_stamps_nothing(client, user, data, session):
     session.query(Contract).filter_by(buy_account="22168").update({"buy_account": ""})
     session.commit()
 
+    from app.models import ExportLine
+
     login(client)
     download(client, format="csv")
 
     session.expire_all()
-    assert session.scalars(
-        select(WeeklyPayout).where(WeeklyPayout.export_file_name.is_not(None))
-    ).all() == []
+    assert session.scalars(select(ExportLine)).all() == []
 
 
 def test_refused_export_is_not_audited(client, user, data, session):
@@ -619,14 +602,14 @@ def test_export_uses_the_chosen_amount_field(client, user, data):
     text = download(client, format="csv", amount_field="mt_debit").content.decode("utf-8")
     rows = text.strip().splitlines()[1:]
     assert len(rows) == 1
-    assert rows[0] == "credit,trading,,22501,600.00,profit,2026-12-12~2026-12-18 MT扣帳"
+    assert rows[0] == "credit,trading,,22168,3000.00,profit,2026-12-12~2026-12-25 MT扣帳"
 
 
 def test_rows_without_an_amount_are_left_out(client, user, data):
     """金額是空的那一期不是一筆出入金，不該變成 amount=0 的列。"""
     login(client)
     text = download(client, format="csv").content.decode("utf-8")
-    assert len(text.strip().splitlines()) == 1 + 3      # 三列都有小計
+    assert len(text.strip().splitlines()) == 1 + 2      # 兩列都有小計
     assert ",0.00," not in text
 
 
@@ -656,7 +639,9 @@ def test_export_is_blocked_when_a_row_breaks_the_rules(client, user, data, sessi
 
 def test_export_says_so_when_the_chosen_field_is_all_empty(client, user, data):
     login(client)
-    response = client.get(f"/periods/export?{urlencode(SPAN)}&format=csv&amount_field=entry_cost",
+    # 12/19～12/25 只有紅利區那一列，而進場耗損是業績區才有的欄位
+    response = client.get("/periods/export?period=2026-12-19&period_end=2026-12-25"
+                          "&format=csv&amount_field=entry_cost",
                           follow_redirects=False)
     assert response.status_code == 303
     assert "沒有任何金額可以匯出" in client.get(PERIODS).text
@@ -698,7 +683,9 @@ def test_pages_offer_both_export_buttons(client, user, data):
         # 帶期間：不帶的話週表會停在本週，而 fixture 的快照不在那一週 ——
         # 那時是試算狀態，匯出鈕本來就不該出現
         page = client.get(path if path == "/contracts" else PERIODS).text
-        assert "format=xlsx" in page and "format=csv" in page
+        # 格式 2026-12-31 挪到確認頁選，連結上不再帶 format ——
+        # 見 test_the_filter_bar_offers_one_button_per_export_kind
+        assert page.count("data-export") >= 1
 
 
 def test_partial_returns_only_the_table_fragment(client, user, data):
@@ -712,7 +699,7 @@ def test_partial_returns_only_the_table_fragment(client, user, data):
 def test_filter_by_date_range(client, user, data):
     login(client)
     page = rows_of(client.get("/contracts?trade_date.from=2026-12-01").text)
-    assert "22168" in page and "22501" not in page
+    assert "22501" in page and "22168" not in page
 
 
 def test_filter_by_amount_range_in_dollars(client, user, data):
@@ -882,16 +869,14 @@ def test_a_voided_export_puts_its_rows_back_to_not_exported(client, user, data, 
 
 # ─── 期間是一段區間，不是某一份快照（2026-12-29）────────────────────────
 
-def test_a_span_picks_up_rows_from_every_snapshot_inside_it(client, user, data):
-    """12/12～12/25 橫跨兩份快照，三列都要在。
+def test_a_span_longer_than_one_period_picks_up_every_payout_in_it(client, user, data):
+    """12/12～12/25 橫跨兩期，兩列都要在。
 
-    照快照的 period_start 比對的話，這一段會因為沒有一份快照剛好從 12/12
-    開始而整張表空白 —— 日期選得到卻篩不出東西，比選不到更難理解。
+    期間可以手動指定成任意長度，不限一期七天 —— 篩的是發放日落在哪裡。
     """
     login(client)
     page = client.get("/periods?period=2026-12-12&period_end=2026-12-25").text
     assert "22168" in page and "22501" in page
-    assert "出自 2 份快照" in page
 
 
 def test_a_span_that_cuts_through_a_snapshot_only_takes_the_days_in_it(client, user, data):
@@ -902,19 +887,28 @@ def test_a_span_that_cuts_through_a_snapshot_only_takes_the_days_in_it(client, u
     assert "22501" not in page          # 它的發放日是 12-14
 
 
-def test_a_row_that_cannot_be_converted_blocks_the_whole_file(client, user, data, session):
-    """少發看得見，用錯幣別送出去看不見 —— 所以是擋整批，不是跳過那一列。"""
-    from app.models import ExportRecord
+def test_a_row_whose_rate_is_not_a_number_is_held_back_and_listed(client, user, data,
+                                                                   session):
+    """匯率是人工標記的寫法（HKD7.83651）→ 那一列算不出來，不會混進檔裡。
 
-    row = session.scalars(select(WeeklyPayout).order_by(WeeklyPayout.id)).first()
-    row.used_fx_rate = ""               # 換不回美元
+    2026-12-31 之前這條測的是「換不回美元就擋整批」。發放改成現算之後，匯率
+    解不出 Decimal 的列在產生器那一關就被擋下來了（weekly.generate 的 blocked），
+    根本到不了換匯那一步 —— 但它必須在確認頁上列出來，不然那一期少發了什麼
+    沒有人看得見。
+    """
+    row = session.scalars(
+        select(Contract).where(Contract.buy_account == "22168")
+    ).one()
+    row.fx_rate = "HKD7.83651"
     session.commit()
 
     login(client)
-    response = download(client, format="csv", amount_field="subtotal")
-    assert response.status_code == 303          # 沒產檔，退回週表
-    assert session.scalars(select(ExportRecord)).all() == []
-    assert "換不回美元" in client.get(PERIODS).text
+    page = client.get(f"/periods/export?{urlencode(SPAN)}&format=csv").text
+    assert "匯率不是數字" in page
+
+    text = download(client, format="csv", amount_field="subtotal").content.decode("utf-8")
+    assert "22168" not in text              # 那一列沒進檔
+    assert "22501" in text                  # 算得出來的那一列照出
 
 
 def test_the_span_includes_both_ends(client, user, data):
@@ -1014,26 +1008,18 @@ def payable(session, data):
     session.commit()
 
 
-def test_a_period_without_a_snapshot_still_shows_the_contracts(client, user, payable):
-    """總表有紅利日 22 號，選到 22 號那一天就要看得到 —— 不能因為還沒按過
-    「產生週表」就給一片空白。資料本來就在資料庫的 contract 表裡。
-    """
+def test_any_period_shows_the_contracts(client, user, payable):
+    """總表有紅利日 22 號，選到 22 號那一天就要看得到。資料本來就在 contract。"""
     login(client)
     page = client.get(f"/periods?{ESTIMATE_SPAN}").text
     assert "22168" in page              # 紅利日 22 號那張合約
     assert "這段期間還沒有產生過快照，或目前的篩選條件下沒有資料" not in page
 
 
-def test_an_estimate_says_it_is_an_estimate(client, user, payable):
+def test_the_page_says_the_numbers_are_computed_each_time(client, user, payable):
+    """數字每次開頁都重算，畫面要講出來 —— 不然沒人知道它會跟著總表變。"""
     login(client)
-    assert "試算" in client.get(f"/periods?{ESTIMATE_SPAN}").text
-
-
-def test_a_snapshot_period_is_not_recomputed(client, user, payable):
-    """已經產生過的期間照舊讀快照 —— 那是已經發出去的錢，不跟著總表變動。"""
-    login(client)
-    page = client.get("/periods?period=2026-12-19&period_end=2026-12-25").text
-    assert "試算" not in page
+    assert "每次開頁都從總表現算" in client.get(f"/periods?{ESTIMATE_SPAN}").text
 
 
 def test_filters_work_on_an_estimate_too(client, user, payable):
@@ -1052,39 +1038,25 @@ def test_narrowing_the_span_works_on_an_estimate_too(client, user, payable):
         "/periods?period=2027-01-17&period_end=2027-01-18").text)
 
 
-def test_exporting_an_estimate_finalises_it_first(client, user, payable, session):
-    """試算的期間按匯出 —— 先定案再產檔，一個動作。
-
-    這條原本是「試算不給匯出」。定案與匯出合併之後（2026-12-29），擋下來反而
-    是錯的：那會讓人卡在一個沒有按鈕可以解的狀態。
-    """
-    from app.models import WeeklyReport
-
+def test_exporting_a_period_needs_no_finalising(client, user, payable, session):
+    """按匯出就拿到檔案 —— 沒有「先定案」這一步了（2026-12-31 拔掉快照）。"""
     login(client)
-    # data fixture 本來就有兩份快照（別的期間），所以比增量不比總數
-    before = session.scalar(select(func.count()).select_from(WeeklyReport))
-
     client.get(f"/periods/export?{ESTIMATE_SPAN}&format=csv")
     response = client.post(f"/periods/export?{ESTIMATE_SPAN}", data={"format": "csv"},
                            follow_redirects=False)
 
     assert response.status_code == 200, "應該直接拿到檔案"
-    session.expire_all()
-    after = session.scalar(select(func.count()).select_from(WeeklyReport))
-    assert after == before + 1, "這一期要被定案成一份新的快照"
 
 
-def test_an_estimate_writes_nothing(client, user, payable, session):
-    """開個頁面不該產生快照 —— 快照是「已發放的錢」的憑據。"""
-    from sqlalchemy import func
+def test_opening_the_page_writes_nothing(client, user, payable, session):
+    """開個頁面不該留下任何東西 —— 發放是算出來的，不落地。"""
+    from app.models import ExportLine, ExportRecord
 
-    from app.models import WeeklyReport
-
-    before = session.scalar(select(func.count()).select_from(WeeklyReport))
     login(client)
     client.get(f"/periods?{ESTIMATE_SPAN}")
     session.expire_all()
-    assert session.scalar(select(func.count()).select_from(WeeklyReport)) == before
+    assert session.scalars(select(ExportRecord)).all() == []
+    assert session.scalars(select(ExportLine)).all() == []
 
 
 def test_no_row_is_dated_outside_the_chosen_period(client, user, payable):
@@ -1215,7 +1187,7 @@ def test_clicking_the_export_button_exports_the_period_on_screen(client, user, d
     login(client)
     page = client.get("/periods?period=2026-12-19&period_end=2026-12-25").text
     href = html_lib.unescape(
-        re.search(r'href="(/periods/export[^"]*format=csv)"', page).group(1)
+        re.search(r'href="(/periods/export[^"]*)"', page).group(1)
     )
     assert "period=2026-12-19" in href and "period_end=2026-12-25" in href
 
@@ -1233,14 +1205,14 @@ def test_the_partial_carries_the_period_heading_too(client, user, data):
     """即時重畫換掉的那一塊要包含「這是哪一段」。
 
     期間變成篩選列的控制項之後，改日期走的是即時重畫（只換 partial 回傳的
-    東西）。標題與「出自 N 份快照」留在整頁模板的話，表格換成新的一段了，
-    上面還寫著舊的那一段 —— 而那兩個數字正是用來核對自己在看哪一段的。
+    東西）。標題與合計留在整頁模板的話，表格換成新的一段了，上面還寫著舊的
+    那一段 —— 而那兩個數字正是用來核對自己在看哪一段的。
     """
     login(client)
     html = client.get("/periods?period=2026-12-12&period_end=2026-12-18&partial=1").text
     assert "<nav>" not in html, "partial 不該是整頁"
     assert "2026-12-12 ～ 2026-12-18" in html
-    assert "份快照" in html
+    assert "列，紅利合計" in html
 
 
 def test_the_period_is_the_only_date_control_on_the_weekly_page(client, user, data):
@@ -1260,10 +1232,8 @@ def test_the_period_is_the_only_date_control_on_the_weekly_page(client, user, da
 
 # ─── 分頁（2026-12-30）──────────────────────────────────────────────────
 
-# 這 35 列全在這一段裡，而且這一段有快照 —— 走的是 SQL 分頁那條路
+# 這 35 列全發在這一段裡
 MANY_SPAN = "period=2027-02-06&period_end=2027-02-12"
-# 同一批合約的紅利日是 10 號，這一段沒有快照 —— 走的是現算那條路
-ESTIMATE_MANY_SPAN = "period=2027-03-06&period_end=2027-03-12"
 
 
 @pytest.fixture
@@ -1273,29 +1243,29 @@ def many(session):
     多出來的五列才是重點：第一頁畫不到它們，而合計、列數、頁碼都得講得出
     它們還在。兩區的列數刻意不一樣（紅利 20、業績3% 15），合計才分得出是
     哪一區算錯。
+
+    90000～90014 是 1/30 起陸續進場的新約，進場滿七天那天落在這一段 →
+    業績 3% 區（那一區沒有紅利也沒有 MT 扣帳）；90015～90034 進場夠久，
+    紅利日 10 號落在這一段 → 紅利區。
+
+    編號刻意照「進場日倒序」給：總表就是這樣排的，所以第一頁一定是
+    90000～90029，多出來的五列在第二頁。
     """
-    report = WeeklyReport(period_start=date(2027, 2, 6), period_end=date(2027, 2, 12),
-                          rule_version="v1", generated_by="robert", line_count=35,
-                          subtotal_twd=5_000_000_000)
-    session.add(report)
-    session.flush()
-    for i in range(35):
-        # 進場日各自不同：總表按它倒序排，同一天的話分頁切在哪裡就不固定
-        contract = Contract(
-            buy_account=f"9{i:04d}", trade_date=date(2027, 1, 1) - timedelta(days=i),
-            client_name=f"客{i:02d}", amount_usd=100_000_000_000,
+    for j in range(15):
+        # 進場滿七天落在 2/06～2/12：進場日要在 1/30～2/05，只有七天可用，
+        # 所以這 15 張會共用其中幾天
+        session.add(Contract(
+            buy_account=f"9{j:04d}",
+            trade_date=date(2027, 1, 30) + timedelta(days=j % 7),
+            client_name=f"客{j:02d}", amount_usd=100_000_000_000,
             bonus_day_of_month=10, fx_rate="32.00", rate_coefficient="20", bonus_days=30,
-        )
-        session.add(contract)
-        session.flush()
-        bonus = i < 20
-        session.add(WeeklyPayout(
-            contract_id=contract.id, report_id=report.id,
-            period_start=report.period_start, period_end=report.period_end,
-            section="bonus" if bonus else "perf3",
-            payout_date=date(2027, 2, 9),
-            subtotal=100_000_000 if bonus else 200_000_000,
-            used_fx_rate="32.00", used_rate_coefficient="20",
+        ))
+    for i in range(20):
+        # 進場日各自不同：總表按它倒序排，同一天的話分頁切在哪裡就不固定
+        session.add(Contract(
+            buy_account=f"9{15 + i:04d}", trade_date=date(2027, 1, 1) - timedelta(days=i),
+            client_name=f"客{15 + i:02d}", amount_usd=100_000_000_000,
+            bonus_day_of_month=10, fx_rate="32.00", rate_coefficient="20", bonus_days=30,
         ))
     session.commit()
 
@@ -1382,7 +1352,9 @@ def test_the_weekly_page_is_paged_too(client, user, many):
     login(client)
     page = client.get(f"/periods?{MANY_SPAN}").text
     assert "共 35 列 · 第 1 / 2 頁" in page
-    assert "90030" not in rows_of(page)
+    # 紅利區 20 列在前、業績區 15 列在後，所以業績區最後那幾列在第二頁。
+    # 90013 的發放日是 2/12（進場 2/05 + 7 天），排最後面
+    assert "90013" not in rows_of(page)
 
 
 def test_the_weekly_totals_do_not_move_with_the_page(client, user, many):
@@ -1394,9 +1366,9 @@ def test_the_weekly_totals_do_not_move_with_the_page(client, user, many):
     login(client)
     for page in (client.get(f"/periods?{MANY_SPAN}").text,
                  client.get(f"/periods?{MANY_SPAN}&page=2").text):
-        assert "35 列，紅利合計 NT$ 2000" in page
-        assert "業績3% NT$ 3000" in page
-        assert "總計 NT$ 5000" in page
+        assert "35 列，紅利合計 NT$ 1280000" in page
+        assert "業績3% NT$ 1368000" in page
+        assert "總計 NT$ 2648000" in page
 
 
 def test_each_section_counts_the_whole_span_not_the_page(client, user, many):
@@ -1415,22 +1387,11 @@ def test_showing_one_section_pages_only_that_section(client, user, many):
     login(client)
     page = client.get(f"/periods?{MANY_SPAN}&show=bonus").text
     assert "共 20 列 · 第 1 / 1 頁" in page
-    assert "90019" in rows_of(page)
-    assert "90020" not in rows_of(page)          # 業績區的第一列
+    assert "90034" in rows_of(page)              # 紅利區的最後一列
+    assert "90000" not in rows_of(page)          # 業績區的列
     # 合計仍然含兩區，而且畫面上要講出來
-    assert "總計 NT$ 5000" in page
+    assert "總計 NT$ 2648000" in page
     assert "另一區只是沒印出來" in page
-
-
-def test_an_estimate_is_paged_too(client, user, many):
-    """現算那條路不走 SQL，分頁是在 Python 切的 —— 合計一樣不跟著頁碼走。"""
-    login(client)
-    first = client.get(f"/periods?{ESTIMATE_MANY_SPAN}").text
-    second = client.get(f"/periods?{ESTIMATE_MANY_SPAN}&page=2").text
-    assert "試算" in first
-    assert "共 35 列 · 第 1 / 2 頁" in first
-    assert "共 35 列 · 第 2 / 2 頁" in second
-    assert "90000" in rows_of(first) and "90000" not in rows_of(second)
 
 
 def test_export_is_not_paged(client, user, many):
@@ -1563,44 +1524,28 @@ def test_the_weekly_crm_file_keeps_its_seven_columns_whatever_is_hidden(
 # 紅利」按匯出就只出紅利列 —— 所以確認頁要寫出這次出的是哪一區。
 
 
-@pytest.fixture
-def perf3_row(session, data):
-    """在 data 的基礎上補一列業績3%，才有兩區可以分。"""
-    # 一張合約在同一期只能有一列（唯一約束是 contract_id + period_start），
-    # 所以挑 12/19 那一期還沒有列的 22501
-    contract = session.scalars(select(Contract).where(Contract.buy_account == "22501")).one()
-    report = session.scalars(
-        select(WeeklyReport).where(WeeklyReport.period_start == date(2026, 12, 19))
-    ).one()
-    session.add(WeeklyPayout(
-        contract_id=contract.id, report_id=report.id,
-        period_start=date(2026, 12, 19), period_end=date(2026, 12, 25),
-        section="perf3", payout_date=date(2026, 12, 22),
-        bonus_3pct=9_000_000_000, subtotal=9_000_000_000,
-        used_fx_rate="31.74",
-    ))
-    session.commit()
+# data fixture 本身就是兩區各一列（22168 紅利、22501 業績3%），不必再補
 
 
-def test_weekly_export_covers_both_sections_when_showing_everything(client, user, perf3_row):
-    """沒選區域（＝畫面上兩區都印）時，檔裡就是兩區：紅利 3 列 ＋ 業績 1 列。"""
+def test_weekly_export_covers_both_sections_when_showing_everything(client, user, data):
+    """沒選區域（＝畫面上兩區都印）時，檔裡就是兩區：紅利 1 列 ＋ 業績 1 列。"""
     login(client)
     lines = download(client, format="csv").content.decode("utf-8").splitlines()
-    assert len(lines) == 5  # 表頭 + 4 列
+    assert len(lines) == 3  # 表頭 + 2 列
 
 
-def test_weekly_export_only_covers_the_section_on_screen(client, user, perf3_row):
+def test_weekly_export_only_covers_the_section_on_screen(client, user, data):
     """選了只看紅利，出的檔就只有紅利列。
 
     金額欄固定小計（兩區都有值），所以差別只會來自區域本身。
     """
     login(client)
     lines = download(client, format="csv", show="bonus").content.decode("utf-8").splitlines()
-    assert len(lines) == 4  # 表頭 + 紅利那 3 列，業績那一列沒出
-    assert all(",22501," not in line or "2026-12-12" in line for line in lines[1:])
+    assert len(lines) == 2  # 表頭 + 紅利那 1 列，業績那一列沒出
+    assert all("22501" not in line for line in lines[1:])
 
 
-def test_weekly_export_audit_records_which_section_went_out(client, user, perf3_row, session):
+def test_weekly_export_audit_records_which_section_went_out(client, user, data, session):
     """show 會改變檔裡有哪些錢，所以它要留在稽核的條件裡。"""
     from app.models import AuditLog
 
@@ -1612,7 +1557,7 @@ def test_weekly_export_audit_records_which_section_went_out(client, user, perf3_
     assert entry.detail["filters"]["show"] == "bonus"
 
 
-def test_the_confirm_page_says_which_section_is_going_out(client, user, perf3_row):
+def test_the_confirm_page_says_which_section_is_going_out(client, user, data):
     """少掉一半的錢在 CSV 上看不出來，按下確認之前要看得出來。"""
     login(client)
     page = client.get(f"/periods/export?{urlencode({**SPAN, 'show': 'bonus'})}").text
@@ -1689,14 +1634,14 @@ def test_weekly_sections_each_get_their_own_total(client, user, data):
     """紅利區的合計要跟上面那句文字摘要對得起來。"""
     login(client)
     body = client.get(PERIODS).text
-    # 三列紅利：65910 + 13144 + 65000
-    assert "144054" in body.split("<tfoot")[1]
+    # 紅利區只有 22168 那一列：96570 − 32190 = 64380
+    assert "64380" in body.split("<tfoot")[1]
 
 
 def test_the_weekly_total_covers_every_page(client, user, data):
     login(client)
     body = client.get(f"{PERIODS}&per_page=30&page=1").text
-    assert "144054" in body.split("<tfoot")[1]
+    assert "64380" in body.split("<tfoot")[1]
 
 
 # ── 「帳號或姓名」從現有值選 ─────────────────────────────────────────
@@ -1804,13 +1749,13 @@ def download_weekly_table(client, **params):
 def test_the_weekly_table_export_keeps_twd_as_twd(client, user, data):
     """小計在快照上是台幣，這份報表照原樣出 —— 不像 CRM 檔那樣換回美元。
 
-    fixture 的小計是 65910 元台幣、匯率 32.19。換匯的話會變成 2047.53，
+    紅利那一列的小計是 64380 元台幣、匯率 32.19。換匯的話會變成 2000，
     那正是這份檔與 CRM 檔最容易被搞混的地方。
     """
     login(client)
     text = download_weekly_table(client, format="csv").content.decode("utf-8-sig")
-    assert "65910.00" in text
-    assert "2047" not in text
+    assert "64380.00" in text
+    assert "2000.00" not in text
 
 
 def test_the_weekly_table_export_does_not_stamp_rows_as_exported(client, user, data, session):
@@ -1827,7 +1772,6 @@ def test_the_weekly_table_export_does_not_stamp_rows_as_exported(client, user, d
 
     session.expire_all()
     assert session.scalars(select(ExportLine)).all() == []
-    assert [p.export_code for p in session.scalars(select(WeeklyPayout))] == [None] * 3
 
 
 def test_the_weekly_table_export_is_recorded_as_a_data_export(client, user, data, session):
@@ -1842,7 +1786,7 @@ def test_the_weekly_table_export_is_recorded_as_a_data_export(client, user, data
     record = session.scalar(select(ExportRecord))
     assert record.kind == export_module.DATA
     assert record.source == "periods"
-    assert record.row_count == 3
+    assert record.row_count == 2
 
 
 def test_the_weekly_table_export_puts_each_section_on_its_own_sheet(
@@ -1853,17 +1797,7 @@ def test_the_weekly_table_export_puts_each_section_on_its_own_sheet(
 
     import openpyxl
 
-    report = session.scalar(select(WeeklyReport).where(
-        WeeklyReport.period_start == date(2026, 12, 19)))
-    contract = session.scalar(select(Contract).where(Contract.buy_account == "22501"))
-    session.add(WeeklyPayout(
-        contract_id=contract.id, report_id=report.id,
-        period_start=date(2026, 12, 19), period_end=date(2026, 12, 25),
-        section="perf3", payout_date=date(2026, 12, 23),
-        bonus_3pct=1_800_000_000, entry_cost=200_000_000, subtotal=1_600_000_000,
-        used_fx_rate="31.74", used_rate_coefficient="20"))
-    session.commit()
-
+    # data fixture 本身就是兩區各一列（22168 紅利、22501 業績3%）
     login(client)
     body = download_weekly_table(client, format="xlsx").content
     wb = openpyxl.load_workbook(io.BytesIO(body))
@@ -1878,14 +1812,10 @@ def test_the_weekly_table_export_puts_each_section_on_its_own_sheet(
 def test_the_weekly_table_export_works_on_an_estimate_without_finalising(
     client, user, payable, session
 ):
-    """試算的期間也匯得出來，而且**不會**把這一期定案。
+    """任何一段都匯得出來，而且**不蓋章** —— 這是給人核對的報表。"""
+    from app.models import ExportLine
 
-    與 CRM 那一份相反：那一份按下確認會先 _finalise（上傳 CRM 的錢必須對得回
-    一份快照），這一份只是給人核對的報表，不該因為有人想看一眼就把一期凍起來。
-    """
     login(client)
-    before = session.scalar(select(func.count()).select_from(WeeklyReport))
-
     query = urlencode({"period": "2027-01-17", "period_end": "2027-01-23"})
     client.get(f"/periods/table-export?{query}&format=csv")
     response = client.post(f"/periods/table-export?{query}", data={"format": "csv"},
@@ -1893,7 +1823,34 @@ def test_the_weekly_table_export_works_on_an_estimate_without_finalising(
 
     assert response.status_code == 200, "應該直接拿到檔案"
     session.expire_all()
-    assert session.scalar(select(func.count()).select_from(WeeklyReport)) == before
+    assert session.scalars(select(ExportLine)).all() == []
+
+
+def test_the_filter_bar_offers_one_button_per_export_kind(client, user, payable):
+    """一種匯出一顆按鈕，格式留到確認頁再選。
+
+    原本是「匯出 CRM 檔 Excel／CSV／匯出表格 Excel／CSV」四顆 —— Excel 與 CSV
+    這一對出現兩次，看起來像同一顆按鈕重複了（使用者，2026-12-31）。格式不是
+    「要匯出什麼」而是「用什麼裝」，挪到確認頁跟預覽擺在一起才問得有意義。
+    """
+    login(client)
+    page = client.get(f"/periods?{ESTIMATE_SPAN}").text
+    assert page.count("data-export") == 2, "一種匯出一顆，不要再按格式拆開"
+    # 按鈕文字裡不帶格式。頁面底下的說明段落仍然會提到 Excel 與 CSV，所以只
+    # 看匯出連結本身，不是整頁搜字
+    buttons = re.findall(r"<a[^>]*data-export[^>]*>(.*?)</a>", page, re.S)
+    assert buttons and not any("Excel" in b or "CSV" in b for b in buttons), buttons
+    assert not any("format=" in m for m in re.findall(r'data-export[^>]*href="([^"]*)"', page))
+    assert "/periods/export?" in page, "CRM 出入金匯出"
+    assert "/periods/table-export?" in page, "表格原樣匯出"
+
+
+def test_the_confirm_page_is_where_the_format_is_chosen(client, user, payable):
+    """確認頁才選 Excel 還是 CSV —— 那裡看得到自己要匯出的是什麼。"""
+    login(client)
+    page = client.get(f"/periods/table-export?{ESTIMATE_SPAN}").text
+    assert 'name="format"' in page
+    assert "xlsx" in page and "csv" in page
 
 
 def test_an_estimate_still_offers_the_export_buttons(client, user, payable):

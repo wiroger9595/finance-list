@@ -39,10 +39,16 @@ def test_same_account_different_date_are_different_contracts(session):
     assert session.query(Contract).count() == 2
 
 
-def test_same_account_same_date_violates_unique(session):
+def test_同帳號同日可以有多張合約(session):
+    """總表一列就是一張合約（使用者，2026-12-31）。
+
+    同一天多筆進場、以及入金列與出金列共用 (買入帳號, 進場日)，都是 Eda 檔案
+    裡真實存在的資料。uq_contract_identity 把 372 列的總表擋成 350 張，21 列
+    靜靜消失 —— 身分改由自增的 contract.id 承擔，那條約束不該再存在。
+    """
     _contract(session)
-    with pytest.raises(IntegrityError):
-        _contract(session)
+    _contract(session)
+    assert session.query(Contract).count() == 2
 
 
 def test_same_contract_same_period_violates_unique(session, batch):

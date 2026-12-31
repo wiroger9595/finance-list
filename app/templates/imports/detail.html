@@ -125,38 +125,29 @@
 {% if errors_truncated %}<p class="hint">只顯示前 {{ errors | length }} 筆錯誤。</p>{% endif %}
 {% endif %}
 
-{% if counts %}
+{% if counts and batch.status == 'committed' %}
 <p class="summary">
-  新增 {{ counts.get('new', 0) }} 列 · 已收過 {{ counts.get('seen', 0) }} 列 ·
-  <span {% if counts.get('conflict') %}class="bad"{% endif %}>衝突 {{ counts.get('conflict', 0) }} 列</span>
-  {%- if counts.get('overwritten') %} · 已覆蓋 {{ counts['overwritten'] }} 列{% endif %}
+  新增 {{ counts.get('new', 0) }} 列 · 更新 {{ counts.get('updated', 0) }} 列
+  {%- if counts.get('removed') %} · 移除 {{ counts['removed'] }} 列（這批檔案裡沒有）{% endif %}
   {%- if counts.get('unidentifiable') %} · 無法識別 {{ counts['unidentifiable'] }} 列{% endif %}
 </p>
-{% endif %}
-{% if counts.get('conflict') and batch.status == 'parsed' %}
-<p class="hint">衝突列預設<strong>不會</strong>覆蓋現有資料。要以這次的值為準，勾選該列後再按「確認匯入」。</p>
-{% if conflicts_shown < counts['conflict'] %}
-<p class="bad">這批有 {{ counts['conflict'] }} 列衝突，但只有前 {{ conflicts_shown }} 列顯示得出來、勾得到。
-其餘的這次一律保留現有資料。</p>
-{% endif %}
+{% elif counts %}
+{# 匯入是比對後更新：對得上的更新、新的新增、檔案裡沒有的移除。逐列是新增
+   還是更新要等 commit 當下才算得準，所以這裡只講這批有幾列、現有幾列。 #}
+<p class="summary">
+  確認後會拿這批的 {{ counts.get('writes', 0) }} 列<strong>比對更新</strong>
+  現有的 {{ counts.get('existing', 0) }} 列匯入資料：對得上的更新、新的新增、
+  這批檔案裡沒有的移除。
+  {%- if counts.get('manual') %} 人工建檔的 {{ counts['manual'] }} 列不受影響。{% endif %}
+</p>
 {% endif %}
 <h2>資料預覽（{{ records | length }} 列{% if batch.ok_rows > records | length %}，共 {{ batch.ok_rows }} 列，只顯示前 {{ preview_limit }} 列{% endif %}）</h2>
 <div class="scroll">
 <table>
-  <thead><tr><th class="pick"></th>{% for key, label in fields %}<th>{{ label }}</th>{% endfor %}</tr></thead>
+  <thead><tr>{% for key, label in fields %}<th>{{ label }}</th>{% endfor %}</tr></thead>
   <tbody>
   {% for r in records %}
-  {% set d = decisions.get(r.source_row_number) %}
-  <tr class="{{ d.status.value if d else '' }}">
-    <td class="pick">
-      {%- if d and d.status.value == 'conflict' and batch.status == 'parsed' -%}
-      <input type="checkbox" form="commit-form" name="overwrite"
-             value="{{ d.key | join('@') }}"
-             title="{% for f, pair in d.differences.items() %}{{ f }}：現有 {{ pair[0] }} → 這次 {{ pair[1] }}
-{% endfor %}">
-      {%- elif d and d.status.value == 'seen' -%}<span class="tag seen">已收過</span>
-      {%- endif -%}
-    </td>
+  <tr>
     {% for key, label in fields %}
       {% set v = r.normalized.get(key) %}
       <td{% if key in money_fields %} class="num"{% endif %}>
@@ -167,7 +158,7 @@
     {% endfor %}
   </tr>
   {% else %}
-  <tr><td colspan="{{ fields | length + 1 }}" class="empty">沒有成功解析的列。</td></tr>
+  <tr><td colspan="{{ fields | length }}" class="empty">沒有成功解析的列。</td></tr>
   {% endfor %}
   </tbody>
 </table>

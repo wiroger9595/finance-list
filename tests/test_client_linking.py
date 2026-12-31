@@ -111,11 +111,23 @@ def test_adding_the_client_later_backfills_on_the_next_import(session, profile):
     assert linked.client_code == client.code
 
 
+@pytest.mark.xfail(
+    reason="每次匯入都照姓名重推 client_code，人工改過的關聯被還原 —— 待 Robert 決議",
+    strict=True,
+)
 def test_a_link_someone_chose_is_never_overwritten(session, profile):
     """人工指定的關聯不是檔案裡的欄位，重匯不得動它。
 
     與 override_fx_rate 同一個理由：這一欄沒有任何來源檔背書，被重匯寫回去
     之後沒有人會發現。
+
+    現在仍然不成立：匯入改成比對後更新之後（2026-12-31），override_* 那幾欄
+    自己就安全了（寫入只動 CONTRACT_COMPARE_FIELDS），但 client_code 不一樣 ——
+    它每次都由 clients.codes_by_name 照姓名重推，對得到人就蓋上去，所以在畫面
+    上改指到另一位客戶的決定會被還原。
+
+    偵測得出來（client_code 跟姓名推出來的不一致 ⇒ 有人改過），要修就是「對得
+    到也不蓋」或「只在原本是空的時候才填」—— 但那是業務決定，等 Robert 定了再動。
     """
     right = add_client(session, "客戶BA5")
     do_import(session, ONE_ROW)

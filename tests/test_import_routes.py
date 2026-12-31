@@ -165,6 +165,23 @@ def test_awaiting_mapping_batch_has_a_way_out_of_its_detail_page(
     assert "丟棄這批" in page.text
 
 
+def test_the_preview_says_it_will_update(logged_in, profile, session):
+    """預覽頁要講的是「拿這批比對更新現有幾列」。
+
+    2026-12-31 之前它講「新增／已收過／衝突」還附一欄勾選框，而 commit 其實
+    不逐列問 —— 畫面讓審核的人以為沒勾的列會保留舊資料，比沒改還危險。
+    """
+    _upload(logged_in)
+    batch = session.scalars(select(ImportBatch).order_by(ImportBatch.id.desc())).first()
+    _confirm(logged_in, batch.id)
+
+    page = logged_in.get(f"/imports/{batch.id}").text
+    assert "比對更新" in page, "沒講這批會做什麼"
+    assert 'name="overwrite"' not in page, "勾選框還在，但它已經沒有作用了"
+    assert "衝突" not in page
+    assert "已收過" not in page
+
+
 def test_committing_an_unmapped_batch_says_so_in_chinese(logged_in, profile, session):
     _upload(logged_in)
     batch = session.scalars(select(ImportBatch)).one()
