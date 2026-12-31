@@ -168,7 +168,14 @@ def _effective(row: Mapping[str, Any], field: str) -> str | None:
 
 
 def _amount_usd(row: Mapping[str, Any]) -> Decimal | None:
-    raw = row.get("amount_usd")
+    """這一列要拿來算的美元金額。人工指定優先，與匯率、係數同一條規則。
+
+    兩欄都沒有時回 None，由呼叫端擋下來 —— 金額那一格可能是 'HK30'（港幣，
+    原文在 amount_raw），倍數不猜，發錯的錢收不回來。
+    """
+    raw = row.get("override_amount_usd")
+    if raw is None:
+        raw = row.get("amount_usd")
     if raw is None:
         return None
     try:
@@ -249,7 +256,10 @@ def generate(
         matured = entry + timedelta(days=7)
         if period_start <= matured <= period_end:
             if amount is None or fx is None:
-                blocked.append(Blocked(key, PERF3, matured, _why(amount, fx, None, None)))
+                blocked.append(Blocked(
+                    key, PERF3, matured,
+                    _why(amount, fx, None, None, row.get("amount_raw")),
+                ))
             else:
                 lines.append(_perf3_line(row, key=key, due=matured, amount=amount, fx=fx))
 
@@ -260,7 +270,10 @@ def generate(
         coefficient = _decimal_or_none(_effective(row, "rate_coefficient"))
         days = row.get("bonus_days")
         if amount is None or fx is None or coefficient is None or days is None:
-            blocked.append(Blocked(key, BONUS, due, _why(amount, fx, coefficient, days)))
+            blocked.append(Blocked(
+                key, BONUS, due,
+                _why(amount, fx, coefficient, days, row.get("amount_raw")),
+            ))
             continue
         lines.append(_bonus_line(
             row, key=key, due=due, amount=amount, fx=fx,
@@ -272,11 +285,16 @@ def generate(
     return Report(period_start, period_end, RULE_VERSION, lines, blocked)
 
 
-def _why(amount, fx, coefficient, days) -> str:
+def _why(amount, fx, coefficient, days, amount_raw=None) -> str:
     """擋下來的原因要講得出是哪一欄，不然操作者沒辦法去修。"""
     reasons = []
     if amount is None:
-        reasons.append("金額是空的")
+        # 「金額是空的」會讓人跑去看一格其實有字的格子。原文帶出來，
+        # 操作者一眼就知道要去指定美元金額而不是去找 Eda 補資料
+        reasons.append(
+            f"金額不是美元（{amount_raw}，可在合約上人工指定美元金額）"
+            if amount_raw else "金額是空的"
+        )
     if fx is None:
         reasons.append("匯率不是數字（可在合約上人工指定匯率）")
     if coefficient is None:

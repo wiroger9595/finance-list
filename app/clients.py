@@ -140,7 +140,11 @@ def contract_stats(session: Session) -> dict[str, dict[str, Any]]:
         select(
             Contract.client_code,
             func.count().label("contracts"),
-            func.sum(Contract.amount_usd).label("amount"),
+            # 人工指定優先，與統計頁的 stats.inflow_usd 同一條規則 —— 兩邊
+            # 不一致的話，客戶頁的合計與統計頁的入金會差一筆而且沒有人說得出為什麼
+            func.sum(
+                func.coalesce(Contract.override_amount_usd, Contract.amount_usd)
+            ).label("amount"),
             func.min(Contract.trade_date).label("first"),
             func.max(Contract.trade_date).label("last"),
         )

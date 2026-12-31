@@ -391,6 +391,10 @@ class Contract(Base):
         ForeignKey("client.code", ondelete="SET NULL"), index=True
     )
     amount_usd: Mapped[int | None] = mapped_column(BigInteger)
+    # 金額那一格解不出美元時的原文。總表有 'HK30' 這種港幣寫法 —— 倍數只有
+    # Eda 知道，系統不猜（猜錯是一筆不會報錯的錯帳），所以 amount_usd 留 None、
+    # 原文存這裡，等人工指定 override_amount_usd。見 mapper 的 money_text。
+    amount_raw: Mapped[str | None] = mapped_column(String(32))
 
     # 紅利日拆成兩欄（來源檔 F 欄一格同時裝著兩件事，見 mapper 的 bonus_day）。
     # 號數存整數不存「每月 02 號」原文：週報表就是按號數分組，而且「該週含月底
@@ -427,8 +431,12 @@ class Contract(Base):
     # 網頁上填的、不在 Eda 的檔案裡，進了那份清單的話下一次重匯會把它們寫回
     # None，列 86 指定的 33.1 就這樣靜悄悄消失。
     #
-    # 算報表時：匯率先看 override_fx_rate，沒有才用 fx_rate；係數同理。
+    # 算報表時：匯率先看 override_fx_rate，沒有才用 fx_rate；係數同理；
+    # 金額先看 override_amount_usd，沒有才用 amount_usd。
     override_fx_rate: Mapped[str | None] = mapped_column(String(32))
+    # 非美元那幾列的美元金額，由人填。存 micros 與 amount_usd 同單位 ——
+    # 兩欄會在同一個 coalesce 裡被加總，單位不同會錯 100 萬倍。
+    override_amount_usd: Mapped[int | None] = mapped_column(BigInteger)
     override_rate_coefficient: Mapped[str | None] = mapped_column(String(32))
     override_reason: Mapped[str | None] = mapped_column(Text)
 

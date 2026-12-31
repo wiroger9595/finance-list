@@ -8,16 +8,30 @@
   填的是發放日，不一定要剛好是一期的頭尾。
 </p>
 
-{# 試算狀態不給匯出：沒定案的數字變成檔案流出去，對不回任何一份快照 #}
-{{ filter_bar(fields, values, errors, options, None if estimated else export_path,
+{# 試算狀態照樣給匯出。原本這裡是 `None if estimated else export_path`，理由
+   寫「沒定案的數字流出去對不回快照」—— 但定案與匯出早就合併了（2026-12-29）：
+   CRM 匯出按下確認會先 _finalise 這一期再產檔，所以檔案一定對得回一份快照。
+   擋著只是把人卡在一個沒有按鈕可以解的狀態。
+
+   表格匯出則不定案：那是給人核對的報表，不該因為有人想看一眼就把一期凍起來。
+   數字是試算的這件事，確認頁上會標明。 #}
+{{ filter_bar(fields, values, errors, options, export_path,
               amount_fields,
               period={'period': weekly_period, 'period_end': weekly_period_end},
               sections=section_views,
-              page_sizes=page_sizes, per_page=per_page) }}
+              page_sizes=page_sizes, per_page=per_page,
+              export_label="匯出 CRM 檔", table_export_path=table_export_path) }}
 {% include "data/_weekly_table.html" %}
 
 <p class="hint">
-  匯出的是 CRM 批次出入金格式（<code>direction,target,user_email,account_number,amount,principal_channel,note</code>），
+  <strong>「匯出表格」</strong>出的是上面這兩張表本身，給人核對用 ——
+  欄位跟畫面同一份（在「欄位顯示」裡關掉的欄位不會出現），
+  金額<strong>照畫面原樣不換匯</strong>（小計等是台幣、MT扣帳是美元）。
+  Excel 一區一張工作表，CSV 是單一檔案、最前面多一欄「區」。
+  它<strong>不能上傳 CRM</strong>，也不會把任何一列標成「已匯出」。
+</p>
+<p class="hint">
+  <strong>「匯出 CRM 檔」</strong>出的是 CRM 批次出入金格式（<code>direction,target,user_email,account_number,amount,principal_channel,note</code>），
   沿用目前的期間與篩選條件。正數出 <code>credit</code>、負數出 <code>debit</code>；
   <code>target</code> 固定 <code>trading</code>（帳號填買入帳號、email 留空），<code>principal_channel</code> 固定 <code>profit</code>。
   金額是空的或 0 的列不會出現在檔案裡。

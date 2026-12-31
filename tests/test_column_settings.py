@@ -31,12 +31,13 @@ def test_contract_export_order_is_unchanged_by_the_new_definition():
     """
     assert cols.export_columns(cols.CONTRACT, hidden=()) == [
         ("trade_date", "進場日期"), ("buy_account", "買入帳號"), ("sell_account", "賣出帳號"),
-        ("client_name", "姓名"), ("amount_usd", "金額(US$)"),
+        ("client_name", "姓名"), ("amount_usd", "金額(US$)"), ("amount_raw", "金額原文"),
         ("bonus_day_of_month", "紅利日號數"), ("bonus_status", "狀態"),
         ("fx_rate", "匯率"), ("rate_coefficient", "係數"), ("bonus_days", "天數"),
         ("bonus", "紅利"), ("bonus_3pct", "0.03"), ("bonus_3pct_third", "3%/3"),
         ("entry_cost", "進場耗損"), ("subtotal", "小計"), ("amount_twd", "台幣金額"),
         ("receipt_note", "附註"), ("doc_no", "合約帳號"), ("remark", "備註"),
+        ("override_amount_usd", "人工指定金額"),
         ("override_fx_rate", "人工指定匯率"), ("override_rate_coefficient", "人工指定係數"),
         ("override_reason", "人工指定原因"),
         ("export_code", "匯出編號"), ("export_file_name", "匯出檔名"),
@@ -93,9 +94,45 @@ def test_weekly_sections_each_have_their_own_column_list():
     assert "bonus_3pct" in perf3 and "bonus_3pct" not in bonus
 
 
-def test_weekly_columns_are_screen_only():
-    """週表匯出是 CRM 固定七欄，欄位開關不該有辦法動到它。"""
-    assert cols.export_columns(cols.WEEKLY_BONUS, hidden=()) == []
+def test_weekly_columns_carry_export_fields_for_the_table_export():
+    """週表的「表格原樣匯出」跟畫面吃同一份欄位定義。
+
+    （CRM 出入金那一份是固定七欄，見 crm.CSV_COLUMNS —— 欄位開關碰不到它，
+    兩個匯出是兩回事。）
+    """
+    pairs = cols.export_columns(cols.WEEKLY_BONUS, hidden=())
+    assert ("payout_date", "發放日") in pairs
+    assert ("mt_debit", "MT扣帳(US$)") in pairs
+
+
+def test_hiding_a_weekly_column_drops_it_from_the_table_export_too():
+    """畫面藏起來的欄位不會留在檔案裡 —— 跟總表同一條規則。"""
+    pairs = cols.export_columns(cols.WEEKLY_BONUS, hidden={"mt_debit"})
+    assert all(key != "mt_debit" for key, _ in pairs)
+
+
+def test_the_weekly_rate_cell_exports_as_rate_and_coefficient():
+    """畫面上匯率與係數擠在同一格，匯出要分得開 —— 跟總表同一個做法。"""
+    pairs = cols.export_columns(cols.WEEKLY_BONUS, hidden=())
+    assert ("used_fx_rate", "匯率") in pairs
+    assert ("used_rate_coefficient", "係數") in pairs
+
+
+def test_weekly_money_columns_are_marked_for_formatting():
+    """台幣欄也要套固定小數位。不標的話 micros 會原樣寫進檔案。"""
+    money = cols.export_money_fields(cols.WEEKLY_BONUS)
+    assert {"bonus", "subtotal", "mt_debit"} <= money
+
+
+def test_the_weekly_principal_is_formatted_in_the_export_but_never_totalled():
+    """金額(US$) 是 micros，匯出要換算；但它**不能**進畫面的合計列。
+
+    那一欄在 weekly_payout 上不存在（值來自 contract），_weekly_totals 會對
+    合計欄位下 SUM(sub.c[欄位])，標成 money 的話週表整頁會爆 KeyError。
+    加總本金本來也沒有意義 —— 同一張合約每一期都會出現一次。
+    """
+    assert "amount_usd" in cols.export_money_fields(cols.WEEKLY_BONUS)
+    assert "amount_usd" not in cols.total_fields(cols.WEEKLY_BONUS, hidden=())
 
 
 # ---------------------------------------------------------------- 設定的讀寫
@@ -186,3 +223,10 @@ def test_the_nav_only_shows_the_link_to_people_who_can_use_it(client, make_user)
     make_user("vera", role="viewer")
     login(client, "vera")
     assert "/settings/columns" not in client.get("/contracts").text
+
+
+def test_the_raw_amount_is_not_formatted_as_money():
+    """'HK30' 套金額格式會變成天文數字或當場爆掉 —— 它是文字，不是 micros。"""
+    money = cols.export_money_fields(cols.CONTRACT)
+    assert "amount_raw" not in money
+    assert "override_amount_usd" in money

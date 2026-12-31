@@ -1158,3 +1158,49 @@ def test_a_duplicate_row_inside_the_same_file_still_writes_its_lots(session, lot
     commit_import(session, result.batch.id, actor=REVIEWER, accept_errors=False)
 
     assert session.scalars(select(ContractLots)).one().lots == "12"
+
+
+# ─── 非美元金額（總表的 'HK30'）─────────────────────────────────────────
+
+CSV_FOREIGN_AMOUNT = (
+    "客戶信箱,帳號,金額,日期\n"
+    "alice@example.com,0012345,100.00,2026-04-01\n"
+    "bob@example.com,0012346,HK30,2026-04-02\n"
+)
+
+
+@pytest.fixture
+def profile_money_text(session, profile) -> SourceProfile:
+    """金額那一欄改走 money_text（migration a4f72c9b015e 對正式資料做同一件事）。"""
+    mapping = session.scalar(
+        select(FieldMapping).where(FieldMapping.target_field == "amount_usd")
+    )
+    mapping.transform = "money_text"
+    session.commit()
+    return profile
+
+
+def test_foreign_currency_amount_does_not_drop_the_row(session, profile_money_text):
+    """金額解不出美元時，整列照樣進得來 —— 帳號與日期不該跟著消失。"""
+    result = do_preview(session, CSV_FOREIGN_AMOUNT)
+
+    assert result.batch.error_rows == 0
+    assert result.batch.ok_rows == 2
+
+    rows = session.scalars(
+        select(RawRecord).where(RawRecord.batch_id == result.batch.id)
+        .order_by(RawRecord.source_row_number)
+    ).all()
+    assert rows[1].normalized["amount_usd"] is None
+    assert rows[1].normalized["amount_raw"] == "HK30"
+    assert rows[1].normalized["buy_account"] == "0012346"
+
+
+def test_foreign_currency_amount_reaches_the_contract(session, profile_money_text):
+    """原文要一路寫到 contract 上，畫面才看得見這列為什麼沒有金額。"""
+    batch = do_preview(session, CSV_FOREIGN_AMOUNT).batch
+    commit_import(session, batch.id, actor=REVIEWER, accept_errors=False)
+
+    contract = session.scalar(select(Contract).where(Contract.buy_account == "0012346"))
+    assert contract.amount_usd is None
+    assert contract.amount_raw == "HK30"

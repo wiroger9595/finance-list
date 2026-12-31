@@ -10,7 +10,9 @@
 {% from "_avatar.html" import avatar %}
 {% if user %}
 <nav>
-  <a class="brand" href="/imports">Finance List</a>
+  {# 連 "/" 不連 /stats：首頁是哪一頁只有 main.py 的 index 說了算，寫死在這裡
+     的話下次改首頁會剩這一個連結停在舊的地方 #}
+  <a class="brand" href="/">Finance List</a>
   <a href="/contracts" class="{% if request.url.path.startswith('/contracts') %}on{% endif %}">總表</a>
   <a href="/clients" class="{% if request.url.path.startswith('/clients') %}on{% endif %}">客戶</a>
   <a href="/periods" class="{% if request.url.path.startswith('/periods') %}on{% endif %}">週表</a>

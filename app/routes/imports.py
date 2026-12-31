@@ -264,8 +264,15 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
         for row in display
         if (row.get("transform") or "").partition(":")[0] == "decimal_text"
     }
+    # money_text 同一條線：金額解不出美元時原文照存（總表的 'HK30' 是港幣）。
+    # 有值就是「還沒定價」，不必再解析一次 —— 它拆出來的原文欄位本身就是證據。
+    verbatim_fields = {
+        SPLIT_TRANSFORMS["money_text"][1]: row.get("display_name") or row["target_field"]
+        for row in display
+        if (row.get("transform") or "").partition(":")[0] == "money_text"
+    }
     tolerated: list[tuple[int, str, str]] = []
-    if tolerant_fields:
+    if tolerant_fields or verbatim_fields:
         for record in session.scalars(
             select(RawRecord)
             .where(RawRecord.batch_id == batch_id)
@@ -278,6 +285,10 @@ async def batch_detail(request: Request, session: DbSession, user: Annotated[Use
                 try:
                     Decimal(str(value))
                 except InvalidOperation:
+                    tolerated.append((record.source_row_number, label, str(value)))
+            for target, label in verbatim_fields.items():
+                value = record.normalized.get(target)
+                if value is not None:
                     tolerated.append((record.source_row_number, label, str(value)))
 
     by_row: dict[int, object] = {}

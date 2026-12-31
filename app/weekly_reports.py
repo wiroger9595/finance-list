@@ -29,7 +29,8 @@ from app.models import (
 # 產生器吃得到的欄位。只撈這幾欄而不是整個 Contract：產生器不認識資料庫，
 # 多撈的欄位只會讓「它到底用了什麼算」變模糊
 SOURCE_FIELDS = (
-    "id", "trade_date", "amount_usd", "bonus_day_of_month", "bonus_status",
+    "id", "trade_date", "amount_usd", "amount_raw", "override_amount_usd",
+    "bonus_day_of_month", "bonus_status",
     "fx_rate", "override_fx_rate", "rate_coefficient", "override_rate_coefficient",
     "bonus_days",
 )

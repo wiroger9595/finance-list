@@ -24,6 +24,10 @@ CONTRACT_COMPARE_FIELDS = (
     "sell_account",
     "client_name",
     "amount_usd",
+    # 金額那一格的原文，只有解不出美元時才有值（總表的 'HK30' 是港幣）。
+    # 跟 amount_usd 同一格來的，所以兩欄一起比對：Eda 把那格改成數字之後，
+    # 原文要跟著清掉，不然畫面會一直說這列沒定價。
+    "amount_raw",
     "fx_rate",
     # 紅利日拆成兩欄：號數拿來分組（週報表就是按號數分），狀態留原文
     "bonus_day_of_month",
@@ -72,8 +76,13 @@ RECONCILIATION_FIELDS = (
 # 新增時另外收，編輯時不給改：改了就是另一張合約。
 #
 # 從既有清單推導而不是另外手寫一份：日後 Eda 的檔案多一欄，表單自動跟上。
+# 只會從檔案來的欄位，表單上不開放：原文是「那一格長怎樣」的紀錄，人在表單
+# 填的是金額本身，填原文沒有意義也沒有來源。
+IMPORT_ONLY_FIELDS = ("amount_raw",)
+
 MANUAL_ENTRY_FIELDS = tuple(
-    f for f in CONTRACT_COMPARE_FIELDS if f not in RECONCILIATION_FIELDS
+    f for f in CONTRACT_COMPARE_FIELDS
+    if f not in RECONCILIATION_FIELDS and f not in IMPORT_ONLY_FIELDS
 )
 
 

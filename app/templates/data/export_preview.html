@@ -4,7 +4,10 @@
 <p class="crumb"><a href="{{ back_url }}">← 回{{ back_label }}</a></p>
 <h1>確認匯出 <small>{{ subtitle }}</small></h1>
 <p class="hint">
-  按下「確認並下載」才會真的產檔、登記匯出紀錄、在來源列蓋上編號。
+  {# stamps 是 false 代表這份匯出不在來源列上蓋「已匯出」（週表的表格報表）。
+     照抄「會蓋編號」會讓人以為這一批錢登記出去了，而那一欄是防重複入帳的
+     依據。沒給就當 true —— 既有的兩個確認頁都會蓋。 #}
+  按下「確認並下載」才會真的產檔、登記匯出紀錄{% if stamps is not defined or stamps %}、在來源列蓋上編號{% endif %}。
   在這一頁離開不會留下任何痕跡。
 </p>
 

@@ -173,3 +173,25 @@ def test_accounts_that_are_not_consecutive_are_only_a_warning(session, profile):
     assert preview.odd_account_pairs == 1
     assert session.scalars(select(ImportError)).all() == []
     assert session.query(Contract).count() == 1
+
+
+# ─── 客戶彙總的金額（非美元列的人工指定）──────────────────────────────
+
+def test_client_totals_use_the_overridden_amount(session):
+    """人工指定的美元金額要算進客戶彙總，不然客戶頁與統計頁會對不起來。"""
+    from datetime import date
+
+    from app.models import Client
+
+    session.add(Client(code="BKS-AAA111", name="客戶BA5"))
+    session.add_all([
+        Contract(buy_account="50062", trade_date=date(2026, 12, 21),
+                 amount_usd=100_000_000, client_code="BKS-AAA111"),
+        # 'HK30' 那種非美元寫法，由人指定成 30 美元
+        Contract(buy_account="50064", trade_date=date(2026, 12, 22),
+                 amount_usd=None, amount_raw="HK30",
+                 override_amount_usd=30_000_000, client_code="BKS-AAA111"),
+    ])
+    session.commit()
+
+    assert clients.contract_stats(session)["BKS-AAA111"]["amount"] == 130_000_000

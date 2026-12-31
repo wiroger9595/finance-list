@@ -29,19 +29,32 @@
 {% endmacro %}
 
 {% macro legend(items) %}
+{% if items %}
 <div class="legend">
   {% for cls, label in items %}<span class="lg"><i class="{{ cls }}"></i>{{ label }}</span>{% endfor %}
 </div>
+{% endif %}
 {% endmacro %}
 
-{% macro panel_card(panel, title, sub, items) %}
-<div class="card" data-panel="{{ panel.name }}">
+{# span 是這張卡在 12 欄格線上佔幾欄。它同時決定 charts.py 用哪個寬度畫圖
+   （見那邊的 W/W23/NARROW/W13）—— 兩邊對不上的話字會被等比縮到看不清楚。 #}
+{% macro panel_card(panel, title, sub, items, span=12) %}
+<div class="card sp{{ span }}" data-panel="{{ panel.name }}">
   <div class="stats-head">
-    <div>
-      <h2>{{ title }}</h2>
-      <p class="sub">{{ sub }}</p>
+    <h2>{{ title }}<span class="sub" title="{{ sub }}">{{ sub }}</span></h2>
+    <div class="headctl">
+      {% if panel.choices %}
+      {# 跟週表的「顯示」同一個做法：換欄位只重畫這一張卡 #}
+      <label class="showpick">顯示
+        <select data-show>
+          {% for value, text in panel.choices %}
+          <option value="{{ value }}" {% if value == panel.show %}selected{% endif %}>{{ text }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      {% endif %}
+      {{ rangepick(panel) }}
     </div>
-    {{ rangepick(panel) }}
   </div>
   {{ legend(items) }}
   <div class="chart" data-chart>{% include "data/_stats_panel.html" %}</div>
@@ -57,34 +70,50 @@
   每一張卡的期間各自獨立，可以停在不同期間互相對照。
 </p>
 
-<div data-panel="kpi">
-  <div class="tilehead"><h2>期間總計</h2>{{ rangepick(panels.kpi) }}</div>
-  <div class="chart" data-chart>{% with panel = panels.kpi %}{% include "data/_stats_panel.html" %}{% endwith %}</div>
-</div>
+<div class="statgrid">
 
-{% with panel = panels.flows %}
-{{ panel_card(panel, "期間流量與剩餘金額",
-   "上下兩格共用同一條時間軸；剩餘金額量級不同，用自己的一格，不疊成第二條 Y 軸。期間拉長會自動改用每週／每月一根。",
-   [("c1", "入金"), ("c2", "出金"), ("cline", "MT扣帳"), ("cbal", "剩餘金額"), ("chatch", "尚未產生週表")]) }}
-{% endwith %}
+  <div class="sp12 kpi" data-panel="kpi">
+    <div class="tilehead"><h2>期間總計</h2>{{ rangepick(panels.kpi) }}</div>
+    <div class="chart" data-chart>{% with panel = panels.kpi %}{% include "data/_stats_panel.html" %}{% endwith %}</div>
+  </div>
 
-{% with panel = panels.breakdown %}
-{{ panel_card(panel, "出金組成",
-   "小計是減出來的 —— 紅利扣 3%/3、業績3% 扣進場耗損。零線上方是發放項、下方是扣項，黑線是實際出金。",
-   [("c1", "紅利"), ("c2", "業績3%"), ("c3", "3%/3（扣）"), ("c4", "進場耗損（扣）"), ("cnet", "實際出金")]) }}
-{% endwith %}
-
-<div class="two">
-  {% with panel = panels.monthly %}
-  {{ panel_card(panel, "月度入出金對比",
-     "期間內的每個月。預設整年 —— 它要看的是月跟月之間的差，不是某一天。",
-     [("c1", "入金"), ("c2", "出金")]) }}
+  {% with panel = panels.growth %}
+  {{ panel_card(panel, "累積成長",
+     "兩線的落差就是剩餘金額。預設吃全部資料。",
+     [("c1", "累積入金"), ("c2", "累積出金"), ("cgap", "剩餘金額")], 8) }}
   {% endwith %}
+
   {% with panel = panels.ranking %}
   {{ panel_card(panel, "客戶排行",
-     "按期間入金排序。前 10 位之外併成「其他」，未關聯的錢自己一列。",
-     [("c1", "入金"), ("c2", "出金")]) }}
+     "按期間入金排序，未關聯的錢自己一列。",
+     [("c1", "入金"), ("c2", "出金")], 4) }}
   {% endwith %}
+
+  {# 流量佔整列：它是唯一要看到每一天的圖，壓成半列就只剩一片糊的長條 #}
+  {% with panel = panels.flows %}
+  {{ panel_card(panel, "期間流量與剩餘金額",
+     "上下兩格共用時間軸，剩餘金額不疊成第二條 Y 軸。",
+     [("c1", "入金"), ("c2", "出金"), ("cline", "MT扣帳"), ("cbal", "剩餘金額"), ("chatch", "尚未產生週表")], 12) }}
+  {% endwith %}
+
+  {% with panel = panels.breakdown %}
+  {{ panel_card(panel, "出金組成",
+     "紅利扣 3%/3、業績3% 扣進場耗損，兩段相加是小計。",
+     [("c1", "紅利"), ("c2", "業績3%"), ("c3", "3%/3（扣）"), ("c4", "進場耗損（扣）"), ("cnet", "實際出金")], 6) }}
+  {% endwith %}
+
+  {% with panel = panels.payouts %}
+  {{ panel_card(panel, "客戶發放排行",
+     "每位客戶拿到多少，用週表上那一欄的毛額。",
+     [], 6) }}
+  {% endwith %}
+
+  {% with panel = panels.monthly %}
+  {{ panel_card(panel, "月度入出金對比",
+     "期間內的每個月，預設整年。",
+     [("c1", "入金"), ("c2", "出金")], 12) }}
+  {% endwith %}
+
 </div>
 
 <div id="tip"></div>

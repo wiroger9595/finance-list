@@ -20,12 +20,9 @@
     <label class="check">
       <input type="checkbox" name="show" value="{{ c.key }}" {% if c.shown %}checked{% endif %}>
       <span>{{ c.label }}</span>
-      {# 畫面上一格、匯出檔裡好幾欄的那些要寫出來：關掉「匯率」連係數一起不見，
-         不講的話會以為只少了看得到的那一格 #}
-      {% if c.exports | length > 1 %}
-      <span class="hint">匯出：{{ c.exports | join('、') }}</span>
-      {% elif not c.exports %}
-      <span class="hint">畫面限定</span>
+      {# 哪一格該有小字、寫什麼，由 routes/settings.py 的 _note 決定 #}
+      {% if c.note %}
+      <span class="hint">{{ c.note }}</span>
       {% endif %}
     </label>
     {% endfor %}
@@ -35,4 +32,6 @@
   </div>
 </form>
 {% endfor %}
+
+<script src="/static/columns.js?v={{ static_version }}" defer></script>
 {% endblock %}

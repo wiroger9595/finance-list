@@ -87,7 +87,9 @@ async def _forbidden(request: Request, exc: Forbidden):
 
 @app.get("/")
 async def index():
-    return RedirectResponse("/imports", status_code=303)
+    # 首頁是統計頁（Robert 決定，2026-12-30）：每天開第一眼要看的是錢的走勢，
+    # 不是匯入紀錄 —— 那是出事時才查的東西
+    return RedirectResponse("/stats", status_code=303)
 
 
 @app.get("/healthz")

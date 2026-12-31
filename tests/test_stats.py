@@ -155,6 +155,54 @@ def test_分桶接得起來沒有縫():
     ]
 
 
+def test_累積曲線的落差就是剩餘金額(filled):
+    """圖⑤那塊填色面積＝圖①那條餘額線。兩張圖畫的是同一筆錢，不能各算各的。"""
+    start, end = date(2026, 12, 1), date(2026, 12, 31)
+    rows = stats.series(filled, start, end, stats.DAY)
+    balance, _ = stats.balance_series(filled, start, end, rows)
+    growth = stats.cumulative(filled, start, end, stats.DAY)
+    assert [(b.start, cin - cout) for b, cin, cout in growth] == \
+           [(b.start, v) for b, v in balance]
+
+
+def test_累積從區間之前接著算(filled):
+    """12/10 起算時，12/02 與 12/09 那兩張合約要墊在起點 —— 不然曲線從 0 重新長，
+    畫的就不是累積而是當期淨額。"""
+    growth = stats.cumulative(filled, date(2026, 12, 10), date(2026, 12, 31), stats.DAY)
+    assert growth[0][1] >= 160_000 * USD
+
+
+def test_累積只畫到週表涵蓋得到的那一天(filled):
+    """出金未知的那一段繼續畫，落差會假性擴大 —— 看起來像賺更多。"""
+    growth = stats.cumulative(filled, date(2026, 12, 1), date(2026, 12, 31), stats.DAY)
+    assert growth[-1][0].end == date(2026, 12, 18)
+
+
+
+def test_發放排行按選到的那一欄排序(filled):
+    """紅利與業績3% 的排名可能不同 —— 排序要跟著下拉選的那一欄走。"""
+    rows = stats.payout_ranking(filled, date(2026, 12, 1), date(2026, 12, 31), "bonus")
+    # 只有合約 1 那一列有紅利（台幣 40,000 ÷ 31）；合約 2 那列沒填，是 0 不是消失
+    assert rows[0].name == "陳○明"
+    assert rows[0].amount == round(40_000 * USD / 31)   # 換匯四捨五入，不是無條件捨去
+    assert [r.amount for r in rows] == sorted((r.amount for r in rows), reverse=True)
+
+
+def test_發放排行換一欄就換一組數字(filled):
+    """同一段期間，紅利與業績3% 是兩組數字，不能回同一份。"""
+    span = (date(2026, 12, 1), date(2026, 12, 31))
+    bonus = stats.payout_ranking(filled, *span, "bonus")
+    perf = stats.payout_ranking(filled, *span, "bonus_3pct")
+    assert sum(r.amount for r in bonus) != sum(r.amount for r in perf)
+
+
+def test_發放排行的未關聯自己一列(filled):
+    """跟客戶排行同一條規矩：等人處理的錢不藏進彙總列。"""
+    rows = stats.payout_ranking(filled, date(2026, 12, 1), date(2026, 12, 31), "bonus")
+    assert [r.name for r in rows].count("未關聯") <= 1
+
+
+
 # ── 頁面 ────────────────────────────────────────────────────────────
 def login(client, username="robert", password="correct-horse-battery"):
     return client.post("/login", data={"username": username, "password": password},
@@ -166,16 +214,17 @@ def test_沒登入看不到統計頁(client):
     assert res.status_code in (302, 303)
 
 
-def test_統計頁五張卡都畫出來(client, user, filled):
+def test_統計頁七張卡都畫出來(client, user, filled):
     login(client)
     res = client.get("/stats")
     assert res.status_code == 200
     body = res.text
-    for title in ("期間總計", "期間流量與剩餘金額", "出金組成", "月度入出金對比", "客戶排行"):
+    for title in ("期間總計", "期間流量與剩餘金額", "出金組成", "月度入出金對比",
+                  "客戶排行", "累積成長", "客戶發放排行"):
         assert title in body
-    # 四張圖 + 每張卡一組日期欄位
-    assert body.count("<svg") == 4
-    assert body.count('class="rangepick"') == 5
+    # 六張圖 + 每張卡一組日期欄位
+    assert body.count("<svg") == 6
+    assert body.count('class="rangepick"') == 7
 
 
 def test_每張卡各帶各的期間(client, user, filled):
@@ -227,3 +276,96 @@ def test_沒有資料也畫得出來(client, user):
     res = client.get("/stats")
     assert res.status_code == 200
     assert "這段期間沒有任何進出。" in res.text
+
+
+def test_累積成長預設吃全部資料(client, user, filled):
+    """它要看的是長期趨勢；切成一個月只剩一小段斜線（spec 2026-12-30）。"""
+    login(client)
+    res = client.get("/stats")
+    body = res.text
+    assert "累積成長" in body
+    # 第一張合約是 12/02，不是其他卡的 12/01
+    assert 'id="growth-from" class="from" value="2026-12-02"' in body
+
+
+def test_首頁就是統計頁(client, user):
+    res = client.get("/", follow_redirects=False)
+    assert res.headers["location"] == "/stats"
+
+
+# ─── 非美元入金（總表的 'HK30'）────────────────────────────────────────
+
+def test_金額不是美元的列不算成零入金(filled):
+    """'HK30' 是港幣，倍數只有 Eda 知道。猜一個數字比不算更糟，但不能靜悄悄。"""
+    filled.add(Contract(id=4, buy_account="50004", trade_date=date(2026, 12, 17),
+                        amount_usd=None, amount_raw="HK30"))
+    filled.commit()
+    total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
+    assert total.unpriced == 1
+    assert total.inflow == 200_000 * USD   # 沒有被當成 0 混進來
+    assert total.contracts == 3            # 算不出錢的列不進「N 張合約進場」
+
+
+def test_人工指定的美元金額會被算進入金(filled):
+    filled.add(Contract(id=4, buy_account="50004", trade_date=date(2026, 12, 17),
+                        amount_usd=None, amount_raw="HK30",
+                        override_amount_usd=30_000 * USD))
+    filled.commit()
+    total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
+    assert total.inflow == 230_000 * USD
+    assert total.unpriced == 0
+    assert total.contracts == 4
+
+
+def test_人工指定蓋過檔案裡的金額(filled):
+    """兩個都有值時以人工指定為準 —— 與匯率的 override 同一條規則。"""
+    contract = filled.get(Contract, 1)
+    contract.override_amount_usd = 1_000 * USD
+    filled.commit()
+    total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
+    assert total.inflow == 101_000 * USD   # 100,000 那列換成 1,000
+
+
+def test_排行用的也是人工指定後的金額(filled):
+    contract = filled.get(Contract, 1)
+    contract.override_amount_usd = 1_000 * USD
+    filled.commit()
+    rows = stats.ranking(filled, date(2026, 12, 1), date(2026, 12, 31))
+    assert {r.code: r.inflow for r in rows}["BKS-AAA111"] == 1_000 * USD
+
+
+def test_沒定價的列在畫面上講出來(client, user, filled):
+    """少一筆錢又說不出少了什麼，比數字不對還難查。"""
+    filled.add(Contract(id=4, buy_account="50004", trade_date=date(2026, 12, 17),
+                        amount_usd=None, amount_raw="HK30"))
+    filled.commit()
+    login(client)
+    res = client.get("/stats/panel/kpi?from=2026-12-01&to=2026-12-31")
+    assert "1 列的金額不是美元" in res.text
+    assert "HK30" in res.text
+
+
+def test_發放排行換一欄就換一張圖(client, user, filled):
+    """partial 只回圖（下拉本身留在卡頭不重畫），所以驗的是圖裡的數字換了。"""
+    login(client)
+    span = "from=2026-12-01&to=2026-12-31"
+    bonus = client.get(f"/stats/panel/payouts?{span}&show=bonus").text
+    perf = client.get(f"/stats/panel/payouts?{span}&show=bonus_3pct").text
+    assert "紅利" in bonus and "業績3%" in perf
+    assert bonus != perf
+
+
+def test_發放排行的選擇寫得回網址(client, user, filled):
+    """重整要回到同一個畫面：選到的那一欄要被標成 selected。"""
+    login(client)
+    body = client.get("/stats?payouts.show=bonus_3pct").text
+    assert 'value="bonus_3pct" selected' in body
+    # 沒帶參數時預設紅利
+    assert 'value="bonus" selected' in client.get("/stats").text
+
+
+def test_左上角的站名連回首頁(client, user, filled):
+    """首頁是統計頁，站名就該連到那裡 —— 連回匯入紀錄是改首頁之前的舊行為。"""
+    login(client)
+    body = client.get("/contracts").text
+    assert '<a class="brand" href="/">' in body

@@ -24,7 +24,7 @@ from app import crm, exports, table_columns, weekly, weekly_reports
 from app import periods as period_rules
 from app.audit import record_action
 from app.auth import DbSession, require_perm
-from app.exporting import to_csv, to_xlsx
+from app.exporting import Section, sections_to_csv, sections_to_xlsx, to_csv, to_xlsx
 from app.money import format_usd
 from app.models import Contract, User, WeeklyPayout, utcnow
 from app.table_filters import FilterField, apply_filters, filter_rows, parse_values
@@ -524,6 +524,10 @@ def _contract_rows(rows, *, exported: dict[int, tuple[str, str]]) -> list[dict]:
             "trade_date": c.trade_date, "buy_account": c.buy_account,
             "sell_account": c.sell_account, "client_name": c.client_name,
             "amount_usd": c.amount_usd,
+            # 原文與人工指定的金額：少了它們，匯出檔上那一列會是一格空白，
+            # 對帳的人看不出是漏填還是非美元
+            "amount_raw": c.amount_raw,
+            "override_amount_usd": c.override_amount_usd,
             "bonus_day_of_month": c.bonus_day_of_month, "bonus_status": c.bonus_status,
             "fx_rate": c.fx_rate, "rate_coefficient": c.rate_coefficient,
             "bonus_days": c.bonus_days,
@@ -551,7 +555,15 @@ def _totals(session, stmt, fields: list[str]) -> dict[str, int | None]:
     if not fields:
         return {}
     sub = stmt.order_by(None).subquery()
-    row = session.execute(select(*[func.sum(sub.c[f]) for f in fields])).one()
+
+    def total(f: str):
+        # 金額的人工指定要算進來，與 stats.inflow_usd、clients.contract_stats
+        # 同一條規則。週表那張表沒有這兩欄，所以看 sub 有沒有再決定
+        if f == "amount_usd" and "override_amount_usd" in sub.c:
+            return func.sum(func.coalesce(sub.c.override_amount_usd, sub.c[f]))
+        return func.sum(sub.c[f])
+
+    row = session.execute(select(*[total(f) for f in fields])).one()
     return dict(zip(fields, row))
 
 
@@ -920,6 +932,9 @@ async def list_periods(request: Request, session: DbSession, user: Annotated[Use
             "options": _bonus_day_options(session),
             **paging,
             "export_path": "/periods/export",
+            # 第二個匯出：畫面上這兩張表原樣出成檔案，給人核對用。與上面那個
+            # CRM 出入金檔是兩回事，見 /periods/table-export 那一段的對照表
+            "table_export_path": "/periods/table-export",
             "amount_fields": list(crm.AMOUNT_FIELDS.items()),
             "section_views": SECTION_VIEWS,
             "default_amount_field": crm.DEFAULT_AMOUNT_FIELD,
@@ -1275,5 +1290,241 @@ async def export_periods(
         row.export_code = record.code
         row.export_file_name = record.file_name
 
+    session.commit()
+    return _download(body, fmt=format, file_name=record.file_name)
+
+
+# ── 週表「表格原樣匯出」────────────────────────────────────────────────
+#
+# 與上面的 /periods/export（CRM 批次出入金）是兩個不同的東西，刻意不共用
+# _prepare：
+#
+#   | | CRM 出入金 | 表格原樣匯出 |
+#   | 欄位 | 固定七欄（crm.CSV_COLUMNS） | 跟畫面同一份，吃欄位開關 |
+#   | 幣別 | 台幣欄換回美元 | 照畫面原樣，不換 |
+#   | 蓋章 | 寫 export_line | **不寫** |
+#   | 用途 | 上傳 CRM | 給人核對 |
+#
+# 不蓋章是關鍵：「對帳」那一欄問的是「這筆錢進過哪一份 CRM 檔」。讓一份給人
+# 看的報表去蓋章，真的還沒發出去的錢會在畫面上看起來已經發過，而那個誤會要
+# 到下一期對不起來才會被發現。
+
+WEEKLY_SECTION_TABLES = (
+    (weekly.BONUS, "紅利", table_columns.WEEKLY_BONUS),
+    (weekly.PERF3, "業績 3%", table_columns.WEEKLY_PERF3),
+)
+
+
+def _weekly_table_rows(rows, *, exported: dict[int, tuple[str, str]]) -> list[dict]:
+    """表格匯出要用的列。鍵名對得上 table_columns 那兩份 exports。
+
+    金額一律原樣帶出去（micros），換算成元交給 exporting —— 在這裡先除一次的話
+    小計會經過 float，跟畫面上的數字差一分錢。**不換匯**：台幣欄就是台幣。
+
+    匯率取 used_fx_rate 而不是 contract.fx_rate：人工指定生效後兩者不同，而
+    這一列的錢是照 used_ 那個算出來的。
+
+    exported 與畫面的「對帳」欄同一個來源（export_line，帶金額欄），所以檔案
+    裡那兩欄跟畫面上看到的一致。試算的列 id 是 None，查不到正好就是「尚未匯出」。
+    """
+    return [
+        {
+            "payout_date": p.payout_date,
+            "trade_date": p.contract.trade_date,
+            "buy_account": p.contract.buy_account,
+            "client_name": p.contract.client_name,
+            "amount_usd": p.contract.amount_usd,
+            "bonus_day_of_month": p.contract.bonus_day_of_month,
+            "used_fx_rate": p.used_fx_rate,
+            "used_rate_coefficient": p.used_rate_coefficient,
+            "bonus": p.bonus,
+            "bonus_3pct": p.bonus_3pct,
+            "bonus_3pct_third": p.bonus_3pct_third,
+            "entry_cost": p.entry_cost,
+            "subtotal": p.subtotal,
+            "mt_debit": p.mt_debit,
+            "export_code": exported.get(p.id, (None, None))[0],
+            "export_file_name": exported.get(p.id, (None, None))[1],
+        }
+        for p in rows
+    ]
+
+
+def _weekly_table_sections(session, rows, *, amount_field: str):
+    """兩區各自一塊：自己的欄位、自己的列。回傳 (sections, 要套金額格式的欄位)。
+
+    空的那一區不進檔：畫面上留一張空表是為了說「這裡篩不到東西」，檔案裡留一張
+    只有表頭的工作表沒有這個作用，只會讓人以為資料掉了。
+    """
+    hidden = table_columns.hidden_map(
+        session, (table_columns.WEEKLY_BONUS, table_columns.WEEKLY_PERF3)
+    )
+    exported = exports.exported_lookup(
+        session, source_kind=exports.WEEKLY,
+        source_ids=[r.id for r in rows if r.id is not None],
+        amount_field=amount_field,
+    )
+    sections, money_fields = [], set()
+    for key, name, table in WEEKLY_SECTION_TABLES:
+        picked = [r for r in rows if r.section == key]
+        if not picked:
+            continue
+        sections.append(Section(
+            name,
+            table_columns.export_columns(table, hidden[table]),
+            _weekly_table_rows(picked, exported=exported),
+        ))
+        money_fields |= table_columns.export_money_fields(table)
+    return sections, money_fields
+
+
+def _prepare_weekly_table(request: Request, session, *, format: str):
+    """表格匯出要用的列。**純讀取** —— 不定案、不蓋章、不寫任何東西。
+
+    與 CRM 那條最大的差別就在這裡：那一份按下確認會先 _finalise 這一期，因為
+    上傳 CRM 的錢必須對得回一份快照。這一份是給人核對的報表，沒有那個義務 ——
+    報表不該因為有人想看一眼就把一期凍起來。試算的數字會在確認頁上標明。
+    """
+    if format not in _MEDIA_TYPES:
+        flash(request, f"不支援的匯出格式「{format}」。", "error")
+        raise _Rejected
+
+    amount_field = _chosen_amount_field(request.query_params)
+    chosen, chosen_end = _chosen_period(session, request.query_params)
+    stmt, _ = _weekly_query(request.query_params, chosen, chosen_end, amount_field)
+    rows = session.scalars(stmt.limit(EXPORT_LIMIT)).all()
+    # 與畫面同一條判斷：這一段撈不到快照列就是還沒定案，改印現算的結果
+    estimated = not rows
+    if estimated:
+        values, _ = parse_values(WEEKLY_FILTERS, request.query_params)
+        rows = filter_rows(_estimate_rows(session, chosen, chosen_end),
+                           WEEKLY_FILTERS, values)[:EXPORT_LIMIT]
+
+    # 「顯示」選了哪一區就只出哪一區 —— 跟 CRM 那一份同一條規則，也跟畫面一致
+    shown = _chosen_section(request.query_params)
+    if shown:
+        rows = [row for row in rows if row.section == shown]
+
+    if not rows:
+        flash(request, "目前的期間與篩選條件下沒有資料可以匯出。", "error")
+        raise _Rejected
+    return rows, amount_field, estimated, len(rows) == EXPORT_LIMIT
+
+
+def _weekly_table_summary(request, rows, *, format: str, estimated: bool) -> list[tuple]:
+    shown = _chosen_section(request.query_params)
+    return [
+        # summary 的值是原樣輸出的純文字，不是 Markdown —— 寫 ** 只會印出星號
+        ("內容", "週表的表格，給人核對用。這不是 CRM 出入金檔，不能上傳 CRM"),
+        ("數字", "試算 —— 這一段還沒有快照，總表之後再改這些數字就會跟著變"
+                 if estimated else "快照"),
+        ("幣別", "照畫面原樣，不換匯：紅利、3%/3、業績3%、進場耗損、小計是台幣，"
+                 "金額與 MT扣帳是美元。（換匯只發生在 CRM 出入金檔）"),
+        ("區域", SECTION_NAMES[shown]
+                 + ("（兩區都出）" if not shown else "（只出這一區，另一區不在這份檔裡）")),
+        ("筆數", len(rows)),
+        ("格式", f"{format}（UTF-8 帶 BOM，Excel 直接開）" if format == "csv" else format),
+    ]
+
+
+@router.get("/periods/table-export")
+async def preview_weekly_table_export(
+    request: Request,
+    session: DbSession,
+    user: Annotated[User, Depends(require_perm("export.preview"))],
+    format: str = "xlsx",
+):
+    """確認頁。與另外兩個匯出同一套：看過才產檔，離開不留痕跡。"""
+    try:
+        rows, amount_field, estimated, truncated = _prepare_weekly_table(
+            request, session, format=format
+        )
+    except _Rejected:
+        return _back(request, "/periods")
+
+    sections, money_fields = _weekly_table_sections(
+        session, rows, amount_field=amount_field
+    )
+    # 確認頁只印得下一張表，印第一區的 —— 兩區欄位不同，疊在一起會錯位
+    first = sections[0]
+    return render(
+        request,
+        "data/export_preview.html",
+        {
+            "user": user,
+            "subtitle": f"週表表格 · {format}",
+            "back_url": _query_url(request, "/periods"),
+            "back_label": "週表",
+            "action_url": _query_url(request, "/periods/table-export"),
+            "form_fields": [("format", format), ("expected_rows", len(rows))],
+            "summary": _weekly_table_summary(
+                request, rows, format=format, estimated=estimated
+            ),
+            "columns": [label for _, label in first.columns],
+            "preview_rows": [
+                [_display_cell(row.get(key), key, money_fields) for key, _ in first.columns]
+                for row in first.rows[:20]
+            ],
+            "row_count": len(rows),
+            "problems": [],
+            "problem_count": 0,
+            # 這份不在來源列上蓋「已匯出」，頁首那句話要跟著改 —— 照抄會讓人
+            # 以為這一批錢登記出去了
+            "stamps": False,
+            # 這份檔不進 CRM，也不蓋章 —— 沒有「重複入帳」這回事，所以不列
+            # 「先前已匯出」那一段。檔案裡的「匯出編號／檔名」兩欄照樣會印出
+            # 每一列進過哪一份 CRM 檔
+            "already": [],
+            "already_count": 0,
+            "truncated": truncated,
+            "export_limit": EXPORT_LIMIT,
+        },
+    )
+
+
+@router.post("/periods/table-export")
+async def export_weekly_table(
+    request: Request,
+    session: DbSession,
+    user: Annotated[User, Depends(require_perm("export.run"))],
+    format: Annotated[str, Form()] = "xlsx",
+    expected_rows: Annotated[int | None, Form()] = None,
+):
+    try:
+        rows, amount_field, _estimated, _truncated = _prepare_weekly_table(
+            request, session, format=format
+        )
+    except _Rejected:
+        return _back(request, "/periods")
+
+    if _changed_since_preview(request, expected_rows, len(rows)):
+        return RedirectResponse(
+            _query_url(request, "/periods/table-export"), status_code=303
+        )
+
+    sections, money_fields = _weekly_table_sections(
+        session, rows, amount_field=amount_field
+    )
+    body = (sections_to_xlsx(sections, money_fields) if format == "xlsx"
+            else sections_to_csv(sections, money_fields))
+    try:
+        record = exports.record_export(
+            session,
+            actor=user.username,
+            kind=exports.DATA,
+            source="periods",
+            file_format=format,
+            content=body,
+            row_count=len(rows),
+            filters=_filter_values(request.query_params),
+        )
+    except exports.CodeTaken as exc:
+        flash(request, str(exc), "error")
+        return _back(request, "/periods")
+
+    # 這裡**刻意沒有** record_lines，也沒有把 export_code 寫回列上。
+    # export_line 記的是「這筆錢進過哪一份 CRM 檔」，是防重複入帳的依據；
+    # 一份給人核對的報表蓋上去，真的還沒發的錢會看起來已經發過。
+    # 誰帶走了什麼仍然查得到 —— export_record 與稽核都有記。
     session.commit()
     return _download(body, fmt=format, file_name=record.file_name)

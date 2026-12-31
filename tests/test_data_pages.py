@@ -1729,3 +1729,178 @@ def test_keyword_is_still_free_text(client, user, data):
     rows = rows_of(client.get("/contracts?q=221").text)
 
     assert "22168" in rows and "憶3" not in rows
+
+
+# ─── 非美元金額在總表上的樣子（總表的 'HK30'）────────────────────────
+
+def test_contracts_page_shows_a_foreign_amount_verbatim(client, user, session, data):
+    """金額那一格不是美元時，畫面要印原文並說它還沒定價 —— 印「—」的話，
+    看起來像 Eda 漏填，沒有人會去指定金額。"""
+    session.add(Contract(buy_account="22999", trade_date=date(2026, 12, 23),
+                         client_name="港", amount_usd=None, amount_raw="HK30"))
+    session.commit()
+    login(client)
+    body = client.get("/contracts").text
+    assert "HK30" in body
+    assert "未指定美元金額" in body
+
+
+def test_contracts_page_shows_the_overridden_amount(client, user, session, data):
+    session.add(Contract(buy_account="22998", trade_date=date(2026, 12, 24),
+                         client_name="港2", amount_usd=None, amount_raw="HK30",
+                         override_amount_usd=300_000_000))
+    session.commit()
+    login(client)
+    body = client.get("/contracts").text
+    assert "300.00" in body
+    assert "檔案原文 HK30" in body
+
+
+def test_contract_totals_include_the_overridden_amount(client, user, session, data):
+    """畫面合計與統計頁用同一條規則 —— 兩邊差一筆的話，對帳的人會以為錢不見了。"""
+    session.add(Contract(buy_account="22997", trade_date=date(2026, 12, 25),
+                         client_name="港3", amount_usd=None, amount_raw="HK30",
+                         override_amount_usd=300_000_000))
+    session.commit()
+    login(client)
+    body = client.get("/contracts").text
+    # 既有兩列 100,000 + 20,000，加上人工指定的 300
+    assert "120300.00" in body
+
+
+def test_export_carries_the_raw_amount(client, user, session, data):
+    """匯出檔要帶得出原文與人工指定的金額，拿去對帳的人才知道那列是怎麼回事。"""
+    import io
+
+    import openpyxl
+
+    session.add(Contract(buy_account="22996", trade_date=date(2026, 12, 26),
+                         client_name="港4", bonus_day_of_month=22,
+                         amount_usd=None, amount_raw="HK30",
+                         override_amount_usd=300_000_000))
+    session.commit()
+    login(client)
+    response = download_contracts(client, format="xlsx")
+
+    wb = openpyxl.load_workbook(io.BytesIO(response.content))
+    cells = [c.value for sheet in wb.worksheets for row in sheet.iter_rows() for c in row]
+    assert "HK30" in cells
+    assert 300.0 in cells
+
+
+# ── 週表「表格原樣匯出」────────────────────────────────────────────────
+#
+# 與 /periods/export（CRM 批次出入金）是兩個不同的東西：這一份是給人核對的
+# 報表，欄位跟畫面同一份、幣別照畫面原樣、而且**不蓋「已匯出」章**。
+
+def download_weekly_table(client, **params):
+    """兩段式匯出：先看確認頁，再按確認。與 download() 同一套流程。"""
+    query = urlencode({**SPAN, **params})
+    client.get(f"/periods/table-export?{query}")
+    return client.post(f"/periods/table-export?{query}", data=params,
+                       follow_redirects=False)
+
+
+def test_the_weekly_table_export_keeps_twd_as_twd(client, user, data):
+    """小計在快照上是台幣，這份報表照原樣出 —— 不像 CRM 檔那樣換回美元。
+
+    fixture 的小計是 65910 元台幣、匯率 32.19。換匯的話會變成 2047.53，
+    那正是這份檔與 CRM 檔最容易被搞混的地方。
+    """
+    login(client)
+    text = download_weekly_table(client, format="csv").content.decode("utf-8-sig")
+    assert "65910.00" in text
+    assert "2047" not in text
+
+
+def test_the_weekly_table_export_does_not_stamp_rows_as_exported(client, user, data, session):
+    """這份報表**不蓋章**。
+
+    export_line 記的是「這筆錢進過哪一份 CRM 檔」，是防重複入帳的依據。一份
+    給人核對的報表蓋上去，真的還沒發出去的錢會在畫面上看起來已經發過 ——
+    而那個誤會要到下一期對不起來才會被發現。
+    """
+    from app.models import ExportLine
+
+    login(client)
+    assert download_weekly_table(client, format="csv").status_code == 200
+
+    session.expire_all()
+    assert session.scalars(select(ExportLine)).all() == []
+    assert [p.export_code for p in session.scalars(select(WeeklyPayout))] == [None] * 3
+
+
+def test_the_weekly_table_export_is_recorded_as_a_data_export(client, user, data, session):
+    """誰帶走了什麼仍然查得到 —— 只是 kind 不是 CRM，/exports 上分得開。"""
+    from app import exports as export_module
+    from app.models import ExportRecord
+
+    login(client)
+    assert download_weekly_table(client, format="csv").status_code == 200
+
+    session.expire_all()
+    record = session.scalar(select(ExportRecord))
+    assert record.kind == export_module.DATA
+    assert record.source == "periods"
+    assert record.row_count == 3
+
+
+def test_the_weekly_table_export_puts_each_section_on_its_own_sheet(
+    client, user, data, session
+):
+    """兩區欄位互斥，所以一區一張工作表 —— 跟畫面上分成兩張表同一個理由。"""
+    import io
+
+    import openpyxl
+
+    report = session.scalar(select(WeeklyReport).where(
+        WeeklyReport.period_start == date(2026, 12, 19)))
+    contract = session.scalar(select(Contract).where(Contract.buy_account == "22501"))
+    session.add(WeeklyPayout(
+        contract_id=contract.id, report_id=report.id,
+        period_start=date(2026, 12, 19), period_end=date(2026, 12, 25),
+        section="perf3", payout_date=date(2026, 12, 23),
+        bonus_3pct=1_800_000_000, entry_cost=200_000_000, subtotal=1_600_000_000,
+        used_fx_rate="31.74", used_rate_coefficient="20"))
+    session.commit()
+
+    login(client)
+    body = download_weekly_table(client, format="xlsx").content
+    wb = openpyxl.load_workbook(io.BytesIO(body))
+
+    assert wb.sheetnames == ["紅利", "業績 3%"]
+    # 紅利區有 MT 扣帳、業績區沒有 —— 欄位是一區一份，不是聯集
+    assert "MT扣帳(US$)" in [c.value for c in wb["紅利"][1]]
+    assert "MT扣帳(US$)" not in [c.value for c in wb["業績 3%"][1]]
+    assert "業績3%(NT$)" in [c.value for c in wb["業績 3%"][1]]
+
+
+def test_the_weekly_table_export_works_on_an_estimate_without_finalising(
+    client, user, payable, session
+):
+    """試算的期間也匯得出來，而且**不會**把這一期定案。
+
+    與 CRM 那一份相反：那一份按下確認會先 _finalise（上傳 CRM 的錢必須對得回
+    一份快照），這一份只是給人核對的報表，不該因為有人想看一眼就把一期凍起來。
+    """
+    login(client)
+    before = session.scalar(select(func.count()).select_from(WeeklyReport))
+
+    query = urlencode({"period": "2027-01-17", "period_end": "2027-01-23"})
+    client.get(f"/periods/table-export?{query}&format=csv")
+    response = client.post(f"/periods/table-export?{query}", data={"format": "csv"},
+                           follow_redirects=False)
+
+    assert response.status_code == 200, "應該直接拿到檔案"
+    session.expire_all()
+    assert session.scalar(select(func.count()).select_from(WeeklyReport)) == before
+
+
+def test_an_estimate_still_offers_the_export_buttons(client, user, payable):
+    """試算狀態也要給匯出 —— 後端早就支援（按下確認會先定案再產檔），
+    擋住的只有模板。擋著等於把人卡在一個沒有按鈕可以解的狀態。
+    """
+    login(client)
+    page = client.get(f"/periods?{ESTIMATE_SPAN}").text
+    assert "/periods/export?" in page, "CRM 出入金匯出"
+    assert "/periods/table-export?" in page, "表格原樣匯出"

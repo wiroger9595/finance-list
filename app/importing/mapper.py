@@ -23,8 +23,8 @@ ISO_DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 TRANSFORMS = (
-    "text", "money", "decimal", "decimal_text", "int", "date", "datetime",
-    "email", "account_no", "bool", "bonus_day",
+    "text", "money", "money_text", "decimal", "decimal_text", "int", "date",
+    "datetime", "email", "account_no", "bool", "bonus_day",
 )
 
 # 會一次產出多個內部欄位的 transform，以及它產出哪幾個。
@@ -39,12 +39,18 @@ TRANSFORMS = (
 #
 # 代價是這類 transform 的 target_field 不等於 normalized 的 key —— 所以列在
 # 這裡，是明寫的例外而不是隱性行為。
-SPLIT_TRANSFORMS = {"bonus_day": ("bonus_day_of_month", "bonus_status")}
+SPLIT_TRANSFORMS = {
+    "bonus_day": ("bonus_day_of_month", "bonus_status"),
+    "money_text": ("amount_usd", "amount_raw"),
+}
 
 # 拆出來的欄位在畫面上叫什麼。預覽頁的表頭用的是對照設定的 display_name
 # （「紅利日」），一格拆成兩欄之後兩個表頭會長得一模一樣 —— 審核者分不出
 # 哪一欄是號數、哪一欄是狀態。
-SPLIT_FIELD_LABELS = {"bonus_day_of_month": "號數", "bonus_status": "狀態"}
+SPLIT_FIELD_LABELS = {
+    "bonus_day_of_month": "號數", "bonus_status": "狀態",
+    "amount_usd": "金額(US$)", "amount_raw": "原文",
+}
 
 # 「每月 02 號」：來源檔補零又帶空格，但不能假設它永遠這樣寫
 _BONUS_DAY_RE = re.compile(r"^每月\s*(\d{1,2})\s*號$")
@@ -197,6 +203,20 @@ def apply_transform(value: str | None, transform: str, column: str) -> Any:
             return to_micros_rounded(text)
         except MoneyError as exc:
             raise MappingError(column, str(exc)) from exc
+    if kind == "money_text":
+        # 一格兩件事：解得出是美元金額，解不出是原文（總表的 'HK30' 是港幣）。
+        # 與 decimal_text 同一個精神，差別在金額會被加總 —— 原文不能塞進
+        # amount_usd，不然 SUM 會把它當成 0 還是當成錢全看後端心情。
+        #
+        # 倍數不猜：HK30 是 30 還是 300 只有 Eda 知道，猜錯就是一筆不會報錯的
+        # 錯帳。amount_usd 留 None，報表側本來就會擋（見 weekly 的 _why）。
+        #
+        # 真的打錯字的格子也會被留下來。那是刻意的：整列丟掉的代價是客戶、
+        # 進場日、紅利日跟著消失，而原文留著至少看得見、改得掉。
+        try:
+            return {"amount_usd": to_micros_rounded(text), "amount_raw": None}
+        except MoneyError:
+            return {"amount_usd": None, "amount_raw": text}
     if kind == "decimal":
         try:
             return str(Decimal(text.replace(",", "")))

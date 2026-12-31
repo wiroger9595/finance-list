@@ -19,7 +19,14 @@
     {{ r.display_client }}
     {%- if r.client_code is none and r.client_name %} <span class="tag parsed" title="這個名字不在客戶名單裡">未關聯</span>{% endif -%}
   {%- elif c.key == 'amount_usd' -%}
-    {% if r.amount_usd is not none %}{{ r.amount_usd | usd }}{% else %}<span class="null">—</span>{% endif %}
+    {# 與匯率那一格同一套：人工指定蓋過檔案的值，但原文要看得見。
+       非美元的原文（'HK30' 是港幣）印「—」的話會像 Eda 漏填，就沒有人會去指定 #}
+    {%- if r.override_amount_usd is not none -%}
+    {{ r.override_amount_usd | usd }}<div class="hint">檔案原文 {{ r.amount_raw or (r.amount_usd | usd) }}</div>
+    {%- elif r.amount_usd is not none -%}{{ r.amount_usd | usd }}
+    {%- elif r.amount_raw -%}
+    {{ r.amount_raw }}<div class="hint">未指定美元金額</div>
+    {%- else -%}<span class="null">—</span>{%- endif -%}
   {%- elif c.key == 'bonus_day' -%}
     {# 號數存整數，這裡還原成來源檔的寫法；沒有號數就是出金／平倉那一類 #}
     {%- if r.bonus_day_of_month is not none -%}

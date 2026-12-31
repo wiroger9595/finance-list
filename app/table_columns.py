@@ -48,9 +48,15 @@ class Column:
     # 只在匯出檔裡存在。人工指定的匯率與原因在畫面上是「匯率」那一格底下的
     # 小字，不是自己一欄，但匯出時要能單獨帶走
     on_screen: bool = True
-    # 這一欄是金額：匯出時套金額格式，畫面上進合計列。週表的欄位沒有匯出
-    # （CRM 固定七欄），對它們來說這個旗標只有「要加總」的意思
+    # 這一欄是金額：匯出時套金額格式，畫面上進合計列
     money: bool = False
+    # 「匯出要套金額格式，但畫面不要加總」。沒給就跟著 money。
+    #
+    # 週表的金額(US$) 是唯一的例外：它是 micros，檔案裡不換算會寫出
+    # 100000000000；但它在 weekly_payout 上不存在（值來自 contract），而
+    # _weekly_totals 是對 SQL 下 SUM(sub.c[欄位]) —— 標成 money 會讓週表整頁
+    # 爆 KeyError。加總本金本來也沒有意義：同一張合約每一期都出現一次。
+    export_money: bool | None = None
     # 畫面上靠右對齊（class="num"）。數字欄沒對齊的話，掃一整欄金額要一格一格看
     num: bool = False
 
@@ -66,6 +72,10 @@ _CONTRACT_COLUMNS: tuple[Column, ...] = (
     Column("sell_account", "賣出帳號", (("sell_account", "賣出帳號"),)),
     Column("client_name", "姓名", (("client_name", "姓名"),)),
     Column("amount_usd", "金額(US$)", (("amount_usd", "金額(US$)"),), money=True, num=True),
+    # 金額那一格解不出美元時的原文（'HK30' 是港幣）。畫面上是「金額」格底下的
+    # 小字，沒有自己的欄位；匯出時要分得開，而且**不能標成 money** ——
+    # 套金額格式會把 'HK30' 當成 micros
+    Column("amount_raw", "金額原文", (("amount_raw", "金額原文"),), on_screen=False),
     # 畫面上是一格「每月 22 號」或狀態文字，來源檔是分開的兩欄
     Column("bonus_day", "紅利日",
            (("bonus_day_of_month", "紅利日號數"), ("bonus_status", "狀態"))),
@@ -87,6 +97,10 @@ _CONTRACT_COLUMNS: tuple[Column, ...] = (
     # 看得到它，收在開關裡等於還是沒有
     Column("doc_no", "合約帳號", (("doc_no", "合約帳號"),)),
     Column("remark", "備註", (("remark", "備註"),), hidden_by_default=True),
+    # 人工指定的金額是 micros，與 amount_usd 同單位，所以自己一欄並標成 money；
+    # 下面那三個是文字，混在一起會被套上金額格式
+    Column("override_amount", "人工指定金額",
+           (("override_amount_usd", "人工指定金額"),), money=True, on_screen=False),
     # 畫面上這三個是「匯率」格底下的小字，沒有自己的欄位；匯出時要分得開
     Column("overrides", "人工指定",
            (("override_fx_rate", "人工指定匯率"),
@@ -103,34 +117,57 @@ _CONTRACT_COLUMNS: tuple[Column, ...] = (
 # 所以各自一份清單而不是共用一份再各自挑。
 #
 # 全部預設顯示：週表的每一欄都是對帳要看的，不像總表那樣欄位多到塞不下。
-# 週表匯出是 CRM 固定七欄（app/crm.py 的 CSV_COLUMNS，「不增不減」），所以
-# 這兩份清單一律沒有 exports —— 開關碰不到那個檔。
+#
+# **週表有兩個匯出，這份 exports 只管其中一個**：
+#   - CRM 批次出入金是固定七欄（app/crm.py 的 CSV_COLUMNS，「不增不減」），
+#     不走這份定義 —— 關掉一欄不會讓那個檔少一欄。
+#   - 「表格原樣匯出」（給人核對的報表）走這份定義，跟畫面同一份。
+#
+# 幣別照畫面原樣：紅利／3%/3／業績3%／進場耗損／小計是台幣，金額與 MT扣帳是
+# 美元，表頭都寫出來了。換匯只發生在 CRM 那一份（crm.TWD_FIELDS）。
+#
+# 匯率取 used_fx_rate 而不是合約上的 fx_rate：人工指定生效後兩者不同，而發出去
+# 的錢是照 used_ 那個算的 —— 檔案裡印合約值會對不上實際金額。
+_WEEKLY_RATE_EXPORTS = (("used_fx_rate", "匯率"), ("used_rate_coefficient", "係數"))
+# 編號對得回 /exports，檔名對得回手上那個檔 —— 與總表的「已匯出」同一組
+_WEEKLY_EXPORTED_EXPORTS = (("export_code", "匯出編號"), ("export_file_name", "匯出檔名"))
+
 _WEEKLY_BONUS_COLUMNS: tuple[Column, ...] = (
-    Column("payout_date", "發放日"),
-    Column("trade_date", "進場日期"),
-    Column("buy_account", "買入帳號"),
-    Column("client_name", "姓名"),
-    Column("amount_usd", "金額(US$)", num=True),
-    Column("bonus_day", "紅利日"),
-    Column("fx_rate", "匯率／係數", num=True),
-    Column("bonus", "紅利(NT$)", num=True, money=True),
-    Column("bonus_3pct_third", "3%/3(NT$)", num=True, money=True),
-    Column("subtotal", "小計(NT$)", num=True, money=True),
-    Column("mt_debit", "MT扣帳(US$)", num=True, money=True),
-    Column("exported", "對帳"),
+    Column("payout_date", "發放日", (("payout_date", "發放日"),)),
+    Column("trade_date", "進場日期", (("trade_date", "進場日期"),)),
+    Column("buy_account", "買入帳號", (("buy_account", "買入帳號"),)),
+    Column("client_name", "姓名", (("client_name", "姓名"),)),
+    Column("amount_usd", "金額(US$)", (("amount_usd", "金額(US$)"),),
+           num=True, export_money=True),
+    # 畫面上是一格「每月 22 號」，檔案裡只要號數 —— 這一區的列本來就都是
+    # 「紅利日落在本期」的，狀態文字在這裡沒有用
+    Column("bonus_day", "紅利日", (("bonus_day_of_month", "紅利日號數"),)),
+    Column("fx_rate", "匯率／係數", _WEEKLY_RATE_EXPORTS, num=True),
+    Column("bonus", "紅利(NT$)", (("bonus", "紅利(NT$)"),), num=True, money=True),
+    Column("bonus_3pct_third", "3%/3(NT$)", (("bonus_3pct_third", "3%/3(NT$)"),),
+           num=True, money=True),
+    Column("subtotal", "小計(NT$)", (("subtotal", "小計(NT$)"),), num=True, money=True),
+    Column("mt_debit", "MT扣帳(US$)", (("mt_debit", "MT扣帳(US$)"),),
+           num=True, money=True),
+    Column("exported", "對帳", _WEEKLY_EXPORTED_EXPORTS),
 )
 
 _WEEKLY_PERF3_COLUMNS: tuple[Column, ...] = (
-    Column("payout_date", "發放日"),
-    Column("trade_date", "進場日期"),
-    Column("buy_account", "買入帳號"),
-    Column("client_name", "姓名"),
-    Column("amount_usd", "金額(US$)", num=True),
-    Column("fx_rate", "匯率", num=True),
-    Column("bonus_3pct", "業績3%(NT$)", num=True, money=True),
-    Column("entry_cost", "進場耗損(NT$)", num=True, money=True),
-    Column("subtotal", "小計(NT$)", num=True, money=True),
-    Column("exported", "對帳"),
+    Column("payout_date", "發放日", (("payout_date", "發放日"),)),
+    Column("trade_date", "進場日期", (("trade_date", "進場日期"),)),
+    Column("buy_account", "買入帳號", (("buy_account", "買入帳號"),)),
+    Column("client_name", "姓名", (("client_name", "姓名"),)),
+    Column("amount_usd", "金額(US$)", (("amount_usd", "金額(US$)"),),
+           num=True, export_money=True),
+    # 與紅利區同一組 (key, 表頭)：CSV 把兩區壓成一張表時靠 key 合併欄位，
+    # 兩邊給不同的 key 會讓同一個數字散在兩欄
+    Column("fx_rate", "匯率", _WEEKLY_RATE_EXPORTS, num=True),
+    Column("bonus_3pct", "業績3%(NT$)", (("bonus_3pct", "業績3%(NT$)"),),
+           num=True, money=True),
+    Column("entry_cost", "進場耗損(NT$)", (("entry_cost", "進場耗損(NT$)"),),
+           num=True, money=True),
+    Column("subtotal", "小計(NT$)", (("subtotal", "小計(NT$)"),), num=True, money=True),
+    Column("exported", "對帳", _WEEKLY_EXPORTED_EXPORTS),
 )
 
 TABLES: dict[str, tuple[Column, ...]] = {
@@ -175,7 +212,12 @@ def total_fields(table: str, hidden: Iterable[str]) -> list[str]:
 
 def export_money_fields(table: str) -> set[str]:
     """匯出檔裡要套金額格式的欄位。與有沒有被藏起來無關。"""
-    return {key for c in all_columns(table) if c.money for key, _ in c.exports}
+    return {
+        key
+        for c in all_columns(table)
+        if (c.money if c.export_money is None else c.export_money)
+        for key, _ in c.exports
+    }
 
 
 def hidden_for(session: Session, table: str) -> frozenset[str]:

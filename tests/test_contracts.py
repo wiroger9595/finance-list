@@ -81,7 +81,7 @@ def test_override_fields_are_never_compared():
 def test_imported_columns_are_all_compared():
     """Eda 改哪一欄都要看得出來，所以從檔案讀進來的欄位全部都要比對。"""
     assert set(CONTRACT_COMPARE_FIELDS) == {
-        "sell_account", "client_name", "amount_usd", "fx_rate",
+        "sell_account", "client_name", "amount_usd", "amount_raw", "fx_rate",
         "bonus_day_of_month", "bonus_status", "rate_coefficient", "bonus_days",
         "receipt_note",
         "bonus", "bonus_3pct", "bonus_3pct_third", "entry_cost", "subtotal", "amount_twd",
@@ -110,3 +110,23 @@ def test_every_manual_entry_field_has_a_form_definition():
 
     missing = set(MANUAL_ENTRY_FIELDS) - set(FIELDS)
     assert not missing, f"這幾欄要在 contract_entry.FIELDS 補上標籤與型別：{missing}"
+
+
+def test_amount_raw_is_compared_so_a_fixed_cell_shows_up():
+    """Eda 把 'HK30' 改成真的美元數字時，那一列要是 CONFLICT 不是 SEEN。
+
+    不比對的話，原文會一直留在畫面上說這列沒定價，而檔案其實已經修好了。
+    """
+    _, old = _row(4, amount_usd=None, amount_raw="HK30")
+    existing = {("22168", "2026-12-21"): old}
+    decisions = classify_rows([_row(4, amount_usd=300, amount_raw=None)],
+                              existing=existing, compare_fields=CONTRACT_COMPARE_FIELDS)
+    assert decisions[0].status is RowStatus.CONFLICT
+    assert decisions[0].differences["amount_raw"] == ("HK30", None)
+
+
+def test_amount_raw_is_not_offered_on_the_manual_form():
+    """原文是檔案裡長怎樣的紀錄。人在表單上填的只有美元金額，沒有原文可言。"""
+    from app.contracts import MANUAL_ENTRY_FIELDS
+
+    assert "amount_raw" not in MANUAL_ENTRY_FIELDS

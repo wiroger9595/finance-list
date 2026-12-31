@@ -222,3 +222,30 @@ def test_non_numeric_rate_does_not_make_the_row_fail():
                   [MappingRule("匯率", "fx_rate", "decimal_text")])
     assert row.ok
     assert row.normalized == {"fx_rate": "HKD7.83651"}
+
+
+# ─── 非美元金額（HK30）────────────────────────────────────────────────────
+
+def test_money_text_normalises_a_plain_amount():
+    assert apply_transform("1,234.56", "money_text", "金額") == {
+        "amount_usd": 1_234_560_000, "amount_raw": None,
+    }
+
+
+def test_money_text_keeps_a_foreign_currency_amount_verbatim():
+    """總表的 'HK30' 是港幣，倍數只有 Eda 知道，系統不猜也不丟。"""
+    assert apply_transform("HK30", "money_text", "金額") == {
+        "amount_usd": None, "amount_raw": "HK30",
+    }
+
+
+def test_money_text_does_not_reject_the_row():
+    """money 會把整列擋成錯誤列，money_text 不會 —— 其餘欄位照樣進得來。"""
+    row = map_row(86, {"金額": "HK30", "姓名": "陳○明"}, [
+        MappingRule("金額", "amount_usd", "money_text"),
+        MappingRule("姓名", "client_name", "text"),
+    ])
+    assert row.ok
+    assert row.normalized == {
+        "amount_usd": None, "amount_raw": "HK30", "client_name": "陳○明",
+    }

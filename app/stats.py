@@ -3,9 +3,14 @@
 四張圖與上方總計全部從這裡出來，所以它們天生對得起來 —— 各算各的話，同一頁
 上的「期間出金」與「出金組成」遲早會差一個版本。
 
-**幣別：對外一律美元 micros。** 入金（contract.amount_usd）與 MT 扣帳本來就是
-美元；快照上那五個金額欄是台幣，用那一列自己的 used_fx_rate 換回來，走
-crm.to_usd_micros —— 與 CRM 匯出同一份實作，不另外寫一套。
+**幣別：對外一律美元 micros。** 入金（contract.amount_usd，人工指定時是
+override_amount_usd）與 MT 扣帳本來就是美元；快照上那五個金額欄是台幣，用那
+一列自己的 used_fx_rate 換回來，走 crm.to_usd_micros —— 與 CRM 匯出同一份
+實作，不另外寫一套。
+
+金額那一格不是美元時（總表的 'HK30' 是港幣）amount_usd 是 None，原文在
+amount_raw：倍數不猜，那幾列算成 unpriced 由畫面講出來，與匯率換不回來的
+列同一套處理。
 
 **換不回來的列不當成 0。** 匯率是 'HKD7.83651' 那種人工標記時，crm 會丟
 CannotConvert；匯出必須整批擋下來，但統計頁擋掉整頁只會讓人看不到任何趨勢。
@@ -20,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import joinedload
 
 from app import crm
@@ -51,8 +56,9 @@ class Flow:
     mt_debit: int = 0
     # 紅利／業績3%／3%/3／進場耗損，與 PART_FIELDS 同序
     parts: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
-    contracts: int = 0        # 這一段有幾張合約進場
+    contracts: int = 0        # 這一段有幾張合約進場（算得出金額的）
     unconvertible: int = 0    # 匯率解不出來、沒算進出金的列數
+    unpriced: int = 0         # 金額不是美元（如 HK30）、還沒人工指定的列數
 
 
 @dataclass
@@ -63,6 +69,15 @@ class ClientFlow:
     code: str
     inflow: int = 0
     outflow: int = 0
+
+
+@dataclass
+class ClientPart:
+    """客戶發放排行的一列。amount 是下拉選到的那一欄（紅利或業績3%）。"""
+
+    name: str
+    code: str
+    amount: int = 0
 
 
 def covered_through(session) -> date | None:
@@ -129,13 +144,44 @@ def _usd(payout, name: str) -> int | None:
         return None
 
 
+def inflow_usd(contract) -> int | None:
+    """這張合約算進入金的美元金額。人工指定優先，與匯率的 override 同一條規則。
+
+    兩欄都是 None 代表這一列還沒定價：金額那一格是 'HK30' 那種非美元寫法
+    （原文在 amount_raw），倍數不猜，等人填 override_amount_usd。
+    """
+    if contract.override_amount_usd is not None:
+        return contract.override_amount_usd
+    return contract.amount_usd
+
+
 def _inflow_rows(session, start: date, end: date):
+    """這段期間有金額可談的合約。
+
+    還沒定價的列也要撈出來（amount_raw 有值）—— 在 SQL 這一層濾掉的話，
+    畫面會少一筆錢又說不出少了什麼。金額整格空白的列才是真的沒有金額。
+    """
     stmt = select(Contract).where(
         Contract.trade_date >= start,
         Contract.trade_date <= end,
-        Contract.amount_usd.is_not(None),
+        or_(
+            Contract.amount_usd.is_not(None),
+            Contract.override_amount_usd.is_not(None),
+            Contract.amount_raw.is_not(None),
+        ),
     )
     return session.scalars(stmt).all()
+
+
+def _add_inflow(flow: Flow, contract) -> None:
+    """把一張合約加進一段的入金。定不出價的列只記次數，不記金額 ——
+    與 _add_payout 對稱，而且「N 張合約進場」與入金金額永遠對得起來。"""
+    value = inflow_usd(contract)
+    if value is None:
+        flow.unpriced += 1
+        return
+    flow.inflow += value
+    flow.contracts += 1
 
 
 def _add_payout(flow: Flow, payout) -> None:
@@ -154,8 +200,7 @@ def summary(session, start: date, end: date) -> Flow:
     """一段期間的總計。上方四格與各圖的合計都問它。"""
     total = Flow()
     for contract in _inflow_rows(session, start, end):
-        total.inflow += contract.amount_usd
-        total.contracts += 1
+        _add_inflow(total, contract)
     for payout in _payout_rows(session, start, end):
         _add_payout(total, payout)
     return total
@@ -179,12 +224,50 @@ def series(session, start: date, end: date, grain: str) -> list[tuple[Bucket, Fl
         return flows[edges[lo]]
 
     for contract in _inflow_rows(session, start, end):
-        flow = slot_for(contract.trade_date)
-        flow.inflow += contract.amount_usd
-        flow.contracts += 1
+        _add_inflow(slot_for(contract.trade_date), contract)
     for payout in _payout_rows(session, start, end):
         _add_payout(slot_for(payout.payout_date), payout)
     return [(b, flows[b.start]) for b in slots]
+
+
+def payout_ranking(
+    session, start: date, end: date, part: str, top: int = 10
+) -> list[ClientPart]:
+    """每位客戶拿到多少紅利（或業績3%）。part 是 PART_FIELDS 裡的欄位名。
+
+    用快照上那一欄的**毛額**，不是扣掉 3%/3、進場耗損之後的小計 —— 問
+    「這個客戶紅利多少」時要對得上週表上那一欄，而不是另一個減出來的數字。
+    扣項與小計在出金組成與客戶排行那兩張看得到。
+
+    併列的規矩跟 ranking() 一樣：前 top 位個別列，其餘併一列，未關聯永遠自己
+    一列（那是等人處理的錢，藏進彙總列就沒有人會去處理）。
+    """
+    if part not in PART_FIELDS:
+        part = PART_FIELDS[0]
+    names = dict(session.execute(select(Client.code, Client.name)).all())
+    by_code: dict[str | None, ClientPart] = {}
+
+    for payout in _payout_rows(session, start, end):
+        value = _usd(payout, part)
+        if value is None:
+            continue
+        code = payout.contract.client_code if payout.contract else None
+        if code not in by_code:
+            by_code[code] = ClientPart(
+                name=names.get(code, "未知客戶") if code else "未關聯", code=code or ""
+            )
+        by_code[code].amount += value
+
+    unlinked = by_code.pop(None, None)
+    named = sorted(by_code.values(), key=lambda r: r.amount, reverse=True)
+    rows = named[:top]
+    rest = named[top:]
+    if rest:
+        rows.append(ClientPart(name=f"其他 {len(rest)} 位", code="",
+                               amount=sum(r.amount for r in rest)))
+    if unlinked:
+        rows.append(unlinked)
+    return rows
 
 
 def opening_balance(session, before: date) -> int:
@@ -216,6 +299,34 @@ def balance_series(
     return out, opening
 
 
+def cumulative(
+    session, start: date, end: date, grain: str
+) -> list[tuple[Bucket, int, int]]:
+    """累積入金與累積出金。兩條線的落差就是剩餘金額（見 charts.growth）。
+
+    區間之前的進出要先墊進起點，不然換一次區間曲線就從 0 重新長 —— 那畫的
+    不是累積，是當期淨額（與 opening_balance 同一個理由）。
+
+    一樣只走到週表涵蓋得到的那一桶：出金未知的那段繼續畫，兩線的落差會一路
+    擴大，看起來像賺得更多。
+    """
+    covered = covered_through(session)
+    first, _ = data_range(session)
+    cum_in = cum_out = 0
+    if first is not None and first < start:
+        prior = summary(session, first, start - timedelta(days=1))
+        cum_in, cum_out = prior.inflow, prior.outflow
+
+    out: list[tuple[Bucket, int, int]] = []
+    for bucket, flow in series(session, start, end, grain):
+        if covered is None or bucket.end > covered:
+            break
+        cum_in += flow.inflow
+        cum_out += flow.outflow
+        out.append((bucket, cum_in, cum_out))
+    return out
+
+
 def ranking(session, start: date, end: date, top: int = 10) -> list[ClientFlow]:
     """客戶排行。前 top 位個別列，其餘併一列，未關聯的錢永遠自己一列。
 
@@ -233,7 +344,9 @@ def ranking(session, start: date, end: date, top: int = 10) -> list[ClientFlow]:
         return by_code[code]
 
     for contract in _inflow_rows(session, start, end):
-        slot(contract.client_code).inflow += contract.amount_usd
+        value = inflow_usd(contract)
+        if value is not None:
+            slot(contract.client_code).inflow += value
     for payout in _payout_rows(session, start, end):
         value = _usd(payout, "subtotal")
         if value is None:

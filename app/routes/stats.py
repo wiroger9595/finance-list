@@ -24,9 +24,13 @@ from app.web import render
 router = APIRouter()
 
 # 卡片的順序就是畫面上的順序
-PANELS = ("kpi", "flows", "breakdown", "monthly", "ranking")
+PANELS = ("kpi", "flows", "breakdown", "monthly", "ranking", "growth", "payouts")
+# 發放排行看哪一欄由卡上的下拉決定，預設紅利
+SHOW_FIELDS = {"bonus": "紅利", "bonus_3pct": "業績3%"}
 # 月度對比預設整年：它要比的是月跟月之間，給它單一月份就只剩一根長條
 YEAR_PANELS = frozenset({"monthly"})
+# 累積成長預設吃全部資料：累積曲線切成一個月只剩一小段斜線，看不出成長
+ALL_PANELS = frozenset({"growth"})
 
 
 @dataclass
@@ -37,6 +41,8 @@ class Panel:
     start: date
     end: date
     warn: str = ""
+    show: str = ""            # 有下拉的卡才用得到
+    choices: tuple = ()
     svg: str = ""
     tiles: list[tuple[str, str, str]] = field(default_factory=list)
     headers: tuple[str, ...] = ()
@@ -64,13 +70,21 @@ def _defaults(session) -> dict[str, tuple[date, date]]:
     基準是**資料的最後一天**而不是今天：總表落後一個月的時候，用今天會開出
     一張全空的圖，而那不是「這個月沒進出」，是資料還沒匯進來。
     """
-    _, last = stats.data_range(session)
+    first, last = stats.data_range(session)
     if last is None:
         last = date.today()
     month_start, month_end = _month_bounds(last)
     year = (date(last.year, 1, 1), date(last.year, 12, 31))
-    return {name: year if name in YEAR_PANELS else (month_start, month_end)
-            for name in PANELS}
+    whole = (first or month_start, last)
+    out = {}
+    for name in PANELS:
+        if name in ALL_PANELS:
+            out[name] = whole
+        elif name in YEAR_PANELS:
+            out[name] = year
+        else:
+            out[name] = (month_start, month_end)
+    return out
 
 
 def _quick_ranges(session) -> list[tuple[str, date, date]]:
@@ -105,9 +119,13 @@ def _money_rows(rows: list[tuple[stats.Bucket, stats.Flow]]) -> list[tuple]:
     ]
 
 
-def build_panel(session, name: str, start: date, end: date, warn: str = "") -> Panel:
+def build_panel(session, name: str, start: date, end: date, warn: str = "",
+                show: str = "") -> Panel:
     """一張卡的全部內容。整頁與 partial 走同一條路，不會有兩種長相。"""
     panel = Panel(name=name, start=start, end=end, warn=warn)
+    if name == "payouts":
+        panel.show = show if show in SHOW_FIELDS else next(iter(SHOW_FIELDS))
+        panel.choices = tuple(SHOW_FIELDS.items())
     if warn:
         return panel
 
@@ -127,9 +145,16 @@ def build_panel(session, name: str, start: date, end: date, warn: str = "") -> P
             ("MT 扣帳", charts.money(total.mt_debit), "不計入剩餘金額"),
             ("期末剩餘", charts.money(closing), f"期初 {charts.money(opening)}"),
         ]
+        # 出金與入金各有各的「沒算進來」，兩種可能同時發生 —— 只講一種的話，
+        # 另一種的差額就變成查不出來的錢
+        notes = []
         if total.unconvertible:
-            panel.note = (f"有 {total.unconvertible} 列的匯率換不回美元（例如人工標記的"
-                          f" HKD7.83651），那些錢沒有算進期間出金。")
+            notes.append(f"有 {total.unconvertible} 列的匯率換不回美元（例如人工標記的"
+                         f" HKD7.83651），那些錢沒有算進期間出金。")
+        if total.unpriced:
+            notes.append(f"有 {total.unpriced} 列的金額不是美元（例如 HK30），"
+                         f"在合約上指定美元金額之前不會算進期間入金。")
+        panel.note = " ".join(notes)
         return panel
 
     if name == "ranking":
@@ -139,6 +164,27 @@ def build_panel(session, name: str, start: date, end: date, warn: str = "") -> P
         panel.rows = [(r.name, r.code or "—", charts.money(r.inflow),
                        charts.money(r.outflow), charts.money(r.inflow - r.outflow))
                       for r in rows]
+        return panel
+
+    if name == "payouts":
+        label = SHOW_FIELDS[panel.show]
+        rows = stats.payout_ranking(session, start, end, panel.show)
+        panel.svg = charts.payout_rank(rows, label)
+        panel.headers = ("客戶", "客戶編號", label)
+        panel.rows = [(r.name, r.code or "—", charts.money(r.amount)) for r in rows]
+        if covered and end > covered:
+            panel.note = f"{covered:%m/%d} 之後還沒產生週表，這張只算到那裡。"
+        return panel
+
+    if name == "growth":
+        grain = stats.grain_for(start, end)
+        rows = stats.cumulative(session, start, end, grain)
+        panel.svg = charts.growth(rows, grain)
+        panel.headers = ("期間", "累積入金", "累積出金", "剩餘金額")
+        panel.rows = [(b.label, charts.money(cin), charts.money(cout),
+                       charts.money(cin - cout)) for b, cin, cout in rows]
+        if covered and end > covered:
+            panel.note = f"{covered:%m/%d} 之後還沒產生週表，曲線只畫到那裡。"
         return panel
 
     if name == "monthly":
@@ -190,7 +236,8 @@ async def show_stats(
     panels = []
     for name in PANELS:
         start, end, warn = _range(request.query_params, name, defaults[name])
-        panels.append(build_panel(session, name, start, end, warn))
+        show = request.query_params.get(f"{name}.show", "")
+        panels.append(build_panel(session, name, start, end, warn, show))
     first, last = stats.data_range(session)
     return render(request, "data/stats.html", {
         "user": user,
@@ -210,5 +257,7 @@ async def show_panel(
     if name not in PANELS:
         name = "flows"
     start, end, warn = _range(request.query_params, name, _defaults(session)[name])
+    show = request.query_params.get("show", "")
     return render(request, "data/_stats_panel.html",
-                  {"user": user, "panel": build_panel(session, name, start, end, warn)})
+                  {"user": user,
+                   "panel": build_panel(session, name, start, end, warn, show)})

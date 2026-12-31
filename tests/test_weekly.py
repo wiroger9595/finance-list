@@ -299,3 +299,26 @@ def test_the_entry_plus_seven_rule_decides_membership():
                               period_start=date(2026, 12, 12), period_end=date(2026, 12, 18))
     assert [l.section for l in inside.lines].count(weekly.PERF3) == 1
     assert [l.section for l in outside.lines].count(weekly.PERF3) == 0
+
+
+# ─── 非美元金額的人工指定（總表的 'HK30'）─────────────────────────────
+
+def test_an_overridden_amount_is_used_for_the_payout():
+    """金額的人工指定與匯率的人工指定同一條規則：有就用它。"""
+    rows = _one_contract(amount_usd=None, amount_raw="HK30",
+                         override_amount_usd=50_000_000_000)
+    report = weekly.generate(rows, period_start=date(2026, 12, 5),
+                             period_end=date(2026, 12, 11))
+    baseline = weekly.generate(_one_contract(), period_start=date(2026, 12, 5),
+                               period_end=date(2026, 12, 11))
+    assert [l.subtotal for l in report.lines] == [l.subtotal for l in baseline.lines]
+
+
+def test_an_unpriced_amount_is_blocked_and_says_why():
+    """擋下來要講得出是哪一欄 —— 「金額是空的」會讓人去看一格其實有字的格子。"""
+    rows = _one_contract(amount_usd=None, amount_raw="HK30")
+    report = weekly.generate(rows, period_start=date(2026, 12, 5),
+                             period_end=date(2026, 12, 11))
+    assert report.lines == []
+    assert report.blocked
+    assert "HK30" in report.blocked[0].reason

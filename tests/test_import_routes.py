@@ -396,3 +396,37 @@ def test_tolerated_values_are_not_error_rows(logged_in, profile_with_rate, sessi
         select(func.count()).select_from(ImportErrorRow)
         .where(ImportErrorRow.batch_id == batch.id)
     ) == 0
+
+
+# ─── 非美元金額也要在確認前講出來 ────────────────────────────────────
+
+AMOUNT_CSV = (
+    "客戶信箱,帳號,金額,日期\n"
+    "alice@example.com,0012345,100.00,2026-04-01\n"
+    "bob@example.com,0012346,HK30,2026-04-02\n"
+)
+
+
+@pytest.fixture
+def profile_money_text(session, profile) -> SourceProfile:
+    mapping = session.scalar(
+        select(FieldMapping).where(FieldMapping.target_field == "amount_usd")
+    )
+    mapping.transform = "money_text"
+    mapping.display_name = "金額"
+    session.commit()
+    return profile
+
+
+def test_preview_names_the_rows_whose_amount_is_not_usd(logged_in, profile_money_text,
+                                                        session):
+    """'HK30' 照收，但審核者按確認之前要知道那一列還沒定價。"""
+    logged_in.post("/imports", data={"profile_code": "eda_daily"},
+                   files={"file": ("eda.csv", AMOUNT_CSV.encode("utf-8"), "text/csv")},
+                   follow_redirects=False)
+    batch = session.scalars(select(ImportBatch).order_by(ImportBatch.id.desc())).first()
+    _confirm(batch_client := logged_in, batch.id)
+    page = batch_client.get(f"/imports/{batch.id}")
+
+    assert "HK30" in page.text
+    assert "第 3 列" in page.text

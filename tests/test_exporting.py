@@ -5,7 +5,9 @@ import io
 import openpyxl
 import pytest
 
-from app.exporting import bonus_day_group, to_csv, to_xlsx
+from app.exporting import (
+    Section, bonus_day_group, sections_to_csv, sections_to_xlsx, to_csv, to_xlsx,
+)
 
 COLUMNS = [("trade_date", "進場日期"), ("buy_account", "買入帳號"), ("amount_usd", "金額(US$)")]
 MONEY = {"amount_usd"}
@@ -227,3 +229,47 @@ def test_csv_carries_the_same_annotation():
     lines = text.splitlines()
     assert lines[1].startswith("每月 14 號 non export,")
     assert lines[2].startswith("每月 14 號 exported,")
+
+
+# ── 分區匯出（週表「表格原樣匯出」）────────────────────────────────────
+#
+# 與上面那套按紅利日分組的不同：兩區的欄位本來就不一樣（紅利區沒有業績3%、
+# 業績區沒有 MT 扣帳），所以欄位是一區一份，不是整份檔共用一份。
+
+BONUS_COLUMNS = [("payout_date", "發放日"), ("buy_account", "買入帳號"),
+                 ("bonus", "紅利(NT$)"), ("mt_debit", "MT扣帳(US$)")]
+PERF3_COLUMNS = [("payout_date", "發放日"), ("buy_account", "買入帳號"),
+                 ("bonus_3pct", "業績3%(NT$)")]
+SECTION_MONEY = {"bonus", "mt_debit", "bonus_3pct"}
+
+
+def _sections():
+    return [
+        Section("紅利", BONUS_COLUMNS, [
+            {"payout_date": "2026-12-22", "buy_account": "22168",
+             "bonus": 3_000_000_000, "mt_debit": 100_000_000},
+        ]),
+        Section("業績 3%", PERF3_COLUMNS, [
+            {"payout_date": "2026-12-22", "buy_account": "22501",
+             "bonus_3pct": 900_000_000},
+        ]),
+    ]
+
+
+def test_xlsx_puts_each_section_on_its_own_sheet_with_its_own_columns():
+    wb = openpyxl.load_workbook(io.BytesIO(sections_to_xlsx(_sections(), SECTION_MONEY)))
+    assert wb.sheetnames == ["紅利", "業績 3%"]
+    assert [c.value for c in wb["紅利"][1]] == ["發放日", "買入帳號", "紅利(NT$)", "MT扣帳(US$)"]
+    assert [c.value for c in wb["業績 3%"][1]] == ["發放日", "買入帳號", "業績3%(NT$)"]
+
+
+def test_csv_is_one_file_with_a_section_column_and_the_union_of_columns():
+    """CSV 沒有工作表，兩區壓成一張表。
+
+    欄位取聯集（不是只取共同的那幾欄）—— 只留交集的話紅利與業績3% 兩欄
+    都不見了，而那正是要對帳的數字。某一區沒有的欄位留空。
+    """
+    lines = sections_to_csv(_sections(), SECTION_MONEY).decode("utf-8-sig").splitlines()
+    assert lines[0] == "區,發放日,買入帳號,紅利(NT$),MT扣帳(US$),業績3%(NT$)"
+    assert lines[1] == "紅利,2026-12-22,22168,3000.00,100.00,"
+    assert lines[2] == "業績 3%,2026-12-22,22501,,,900.00"

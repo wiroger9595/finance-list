@@ -32,6 +32,25 @@ def _back() -> RedirectResponse:
     return RedirectResponse("/settings/columns", status_code=303)
 
 
+# 「人工指定」匯出三欄，欄名又長又重複（人工指定匯率／係數／原因），寫在
+# 欄位名旁邊會把那一格的標題擠成兩行、勾選框跟著縮掉。那三欄在匯出檔的
+# 標題列上看得到，設定頁不必再列一次。
+_NO_NOTE = frozenset({"overrides"})
+
+
+def _note(column) -> str:
+    """欄位名後面那行小字。空字串代表這一格不印。"""
+    if column.key in _NO_NOTE:
+        return ""
+    if not column.exports:
+        return "畫面限定"
+    # 畫面上一格、匯出檔裡好幾欄的那些要寫出來：關掉「匯率」連係數一起不見，
+    # 不講的話會以為只少了看得到的那一格
+    if len(column.exports) > 1:
+        return "匯出：" + "、".join(label for _, label in column.exports)
+    return ""
+
+
 @router.get("/columns")
 async def edit_columns(request: Request, session: DbSession, user: ColumnManager):
     hidden = cols.hidden_map(session, cols.TABLES)
@@ -48,7 +67,7 @@ async def edit_columns(request: Request, session: DbSession, user: ColumnManager
                     "columns": [
                         {"key": c.key, "label": c.label,
                          "shown": c.key not in hidden[table],
-                         "exports": [label for _, label in c.exports]}
+                         "note": _note(c)}
                         for c in cols.all_columns(table)
                     ],
                 }

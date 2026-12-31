@@ -1,6 +1,6 @@
 {# 篩選列。控制項依 FilterField.kind 產生，兩個頁面共用同一份。
    加一個篩選欄位只要改路由的欄位定義，這裡不用動。 #}
-{% macro filter_bar(fields, values, errors, options, export_path, amount_fields=None, period=None, sections=None, page_sizes=None, per_page=None) %}
+{% macro filter_bar(fields, values, errors, options, export_path, amount_fields=None, period=None, sections=None, page_sizes=None, per_page=None, export_label="匯出", table_export_path=None) %}
 <form class="filters" data-filters autocomplete="off">
   {# period：週表「看哪一段」的起訖。它跟其他欄位不一樣 —— 不只是篩選，還決定
      要算哪一段（沒快照時從總表現算的就是這一段），所以名字是 period/period_end
@@ -101,17 +101,31 @@
   </div>
   {% endif %}
 
-  <div class="field actions">
+  {# class 是 buttons 不是 actions：全域的 .actions 是頁尾動作列用的，它帶著
+     border-top 與 align-items: center —— 掛在這裡會讓按鈕列憑空多一條分隔線，
+     而且把按鈕推到正中間。contracts.html 開頭那段註解講的是同一個陷阱。 #}
+  <div class="field buttons">
     <label>&nbsp;</label>
     <span class="range">
       <button type="button" data-clear>清除</button>
-      {# export_path 是 None 代表這批資料還不能匯出（例如週表的試算狀態）。
-         直接不給按 —— 按鈕留著卻按不動只會讓人一直試。
+      {# export_path 是 None 代表這批資料還不能匯出。直接不給按 —— 按鈕留著
+         卻按不動只會讓人一直試。
          期間也進 server 端算好的 href：filters.js 還沒載入就按得下去 #}
-      {% if export_path %}
       {% set carried_qs = (period or {}) | urlencode %}
-      <a class="button" data-export href="{{ export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=xlsx">匯出 Excel</a>
-      <a class="button" data-export href="{{ export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=csv">匯出 CSV</a>
+      {% if export_path %}
+      <span class="export-group">
+        <a class="button" data-export href="{{ export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=xlsx">{{ export_label }} Excel</a>
+        <a class="button" data-export href="{{ export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=csv">{{ export_label }} CSV</a>
+      </span>
+      {% endif %}
+      {# 第二組匯出（週表的「表格原樣」給人核對用）。分成兩組並用次要樣式，
+         是因為會造成重複入帳的只有 CRM 那一組 —— 兩組長得一樣的話，誤按的
+         成本不對稱。 #}
+      {% if table_export_path %}
+      <span class="export-group">
+        <a class="button subtle" data-export href="{{ table_export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=xlsx">匯出表格 Excel</a>
+        <a class="button subtle" data-export href="{{ table_export_path }}?{% if carried_qs %}{{ carried_qs }}&amp;{% endif %}format=csv">匯出表格 CSV</a>
+      </span>
       {% endif %}
     </span>
   </div>

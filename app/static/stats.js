@@ -11,6 +11,42 @@
   if (!cards.length) return;
 
   const DEBOUNCE_MS = 250; // 日期欄位用鍵盤改時會一個數字一個數字地觸發
+  // 慢到這個程度才顯示「正在換」。快取命中時大約 30ms 就回來了，無條件加
+  // loading 只會閃一下，比不加還難看
+  const SPINNER_AFTER_MS = 120;
+  const SWAP_MS = 200;     // 與 app.css 的 .chart transition 同步
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+
+  /** 換掉一張卡的內容：舊的淡出、高度順過去、新的淡入。
+   *
+   * 高度要自己接：新舊內容的高度常常不一樣（排行少幾列、月度少幾個桶），
+   * 直接換的話這張卡會瞬間縮一截，底下每一張卡跟著跳。
+   */
+  function swap(target, html) {
+    if (still.matches) {
+      target.innerHTML = html;
+      return;
+    }
+    const before = target.offsetHeight;
+    target.classList.add("swapping");
+    target.style.height = `${before}px`;
+    target.innerHTML = html;
+
+    // 量新高度要先放開高度。鎖著量 scrollHeight 的話，新內容比舊的矮時量到的
+    // 是舊高度（scrollHeight 不會小於 height）—— 起點等於終點，transition 不跑，
+    // 200ms 後解鎖時整塊硬跳一下，比不做過渡還糟
+    target.style.height = "auto";
+    const after = target.offsetHeight;
+    target.style.height = `${before}px`;
+    void target.offsetHeight;  // 逼瀏覽器收下起點，否則同一幀的兩個值會被合併
+    target.style.height = `${after}px`;
+    clearTimeout(target._settle);
+    target._settle = setTimeout(() => {
+      // 高度交還給內容：留著寫死的 px，視窗一縮圖變高就會被裁掉
+      target.style.height = "";
+      target.classList.remove("swapping");
+    }, SWAP_MS);
+  }
 
   function syncUrl() {
     // 網址帶著五張卡的期間，重整與分享連結都回得到同一個畫面
@@ -20,6 +56,8 @@
       if (!pick) continue;
       params.set(`${card.dataset.panel}.from`, pick.querySelector("input.from").value);
       params.set(`${card.dataset.panel}.to`, pick.querySelector("input.to").value);
+      const show = card.querySelector("[data-show]");
+      if (show) params.set(`${card.dataset.panel}.show`, show.value);
     }
     history.replaceState(null, "", `?${params.toString()}`);
   }
@@ -33,7 +71,9 @@
     const to = pick.querySelector("input.to");
     const warn = pick.querySelector(".warn");
     const buttons = [...pick.querySelectorAll(".quick button")];
+    const show = card.querySelector("[data-show]"); // 只有發放排行有
     let timer = null;
+    let slow = null;     // 到點才掛 loading 的那個計時器
     let inflight = null; // 新的請求要蓋掉舊的，否則慢的那個會後到而覆蓋
 
     async function reload() {
@@ -44,17 +84,26 @@
         return;
       }
       warn.textContent = "";
-      const url = `/stats/panel/${name}?from=${from.value}&to=${to.value}`;
+      let url = `/stats/panel/${name}?from=${from.value}&to=${to.value}`;
+      if (show) url += `&show=${encodeURIComponent(show.value)}`;
       const mine = (inflight = fetch(url, { headers: { "X-Requested-With": "fetch" } }));
+      clearTimeout(slow);
+      slow = setTimeout(() => target.classList.add("loading"), SPINNER_AFTER_MS);
       try {
         const res = await mine;
-        if (mine !== inflight) return;
+        if (mine !== inflight) return;   // 後到的舊回應不准蓋掉新的
         if (!res.ok) throw new Error(res.status);
-        target.innerHTML = await res.text();
+        swap(target, await res.text());
         syncUrl();
       } catch (err) {
         // 失敗時留著舊的圖，只說一聲 —— 清空畫面會讓人以為「這段沒資料」
         warn.textContent = "重畫失敗，請再試一次";
+      } finally {
+        // 只有最新那一筆負責收尾：慢的那個回來時畫面早就是別人的了
+        if (mine === inflight) {
+          clearTimeout(slow);
+          target.classList.remove("loading");
+        }
       }
     }
 
@@ -73,6 +122,8 @@
         timer = setTimeout(reload, DEBOUNCE_MS);
       });
     }
+
+    if (show) show.addEventListener("change", reload);
 
     for (const button of buttons) {
       button.addEventListener("click", () => {

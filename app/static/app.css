@@ -169,7 +169,10 @@ dl.meta dd { margin: 0; }
 /* 「顯示」自己佔一整列、排在「清除」底下：它是「要看哪一張表」，不是篩選
    條件，夾在欄位中間沒有人找得到。 */
 .filters .field.sections { grid-column: 1 / -1; }
-.filters .segmented { display: inline-flex; flex-wrap: wrap; gap: 4px;
+/* align-self：.field 是 flex column，預設的 stretch 會把這個 inline-flex 拉成
+   整列寬 —— 三顆按鈕右邊跟著一大片空的灰底，看起來像還有東西沒載完。 */
+.filters .segmented { display: inline-flex; align-self: flex-start;
+  flex-wrap: wrap; gap: 4px;
   background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; }
 .filters .segment { position: relative; }
 /* radio 本身藏起來但留在原位（不是 display:none）—— 鍵盤 Tab 與 :focus-visible
@@ -191,8 +194,17 @@ dl.meta dd { margin: 0; }
 }
 .filters .range { display: flex; align-items: center; gap: 6px; }
 .filters .dash { color: var(--muted); }
-.filters .actions { grid-column: 1 / -1; }
-.filters .actions .range { justify-content: flex-end; flex-wrap: wrap; }
+/* 按鈕列。class 是 buttons 不是 actions —— 全域的 .actions（頁尾動作列）帶著
+   border-top 與 align-items: center，掛在這裡會讓這一列憑空多一條分隔線，而且
+   把按鈕從靠右推到正中間。不是覆寫掉那兩個屬性而是改名：覆寫只是再補一層，
+   下次有人往全域 .actions 加樣式還是會漏進來。 */
+.filters .buttons { grid-column: 1 / -1; }
+/* 清除在左、匯出靠右：auto 的左邊距把兩邊推開，不必為了對齊多包一層。
+   組與組之間的 gap 要明顯大於組內的，否則四顆按鈕看起來是平的一排 ——
+   而分組正是用來區別「這顆會上傳 CRM」與「這顆只是報表」的。 */
+.filters .buttons .range { justify-content: flex-start; flex-wrap: wrap; gap: 24px; }
+.filters .buttons .export-group { display: flex; gap: 8px; flex-wrap: wrap; }
+.filters .buttons .export-group:first-of-type { margin-left: auto; }
 .filters .field-error { color: var(--bad); font-size: 12px; }
 
 button, .button {
@@ -205,6 +217,10 @@ button:hover, .button:hover { border-color: var(--accent); color: var(--accent);
    會退回成灰框。連結型的主要動作（總表的「手動新增合約」）需要它 */
 button.primary, .button.primary { background: var(--accent); color: #fff; border-color: transparent; }
 .button.primary:hover { color: #fff; opacity: .9; }
+/* 次要動作：週表的「匯出表格」。比旁邊的 CRM 匯出退一階，因為誤按的成本不
+   對稱 —— 這一份是給人看的報表，那一份上傳兩次就是重複入帳。 */
+.button.subtle { color: var(--muted); background: transparent; }
+.button.subtle:hover { color: var(--accent); }
 button.danger { color: var(--bad); }
 button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 
@@ -253,7 +269,8 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
   nav .who { display: none; }
   .filters { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); padding: 12px; }
   .filters .field.two { grid-column: span 2; }
-  .filters .actions .range { justify-content: flex-start; }
+  /* 窄螢幕不把匯出推到右邊：那一列本來就會換行，靠右只會讓按鈕散在兩端 */
+  .filters .buttons .export-group:first-of-type { margin-left: 0; }
   h1 { font-size: 18px; }
   /* 表格本來就會橫向捲動，但要讓人看得出來它可以捲 */
   .scroll { -webkit-overflow-scrolling: touch; }
@@ -267,13 +284,62 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 /* ── 統計頁 ─────────────────────────────────────────────────────────
    期間是每張卡自己的（見 app/routes/stats.py）：標題在左、日期靠右貼齊，
    不混進上面那排全頁篩選 —— 混進去就又變成「一組日期管全部」。 */
-.stats-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
-.stats-head > div:first-child { min-width: 0; }
-.stats-head h2 { margin: 0 0 2px; font-size: 15px; }
-.stats-head .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 10px; }
+/* 卡片排在 12 欄格線上。一張卡佔幾欄要跟 charts.py 畫它用的寬度對得起來
+   （W/W23/NARROW/W13）—— 對不上不會變形，但字會被等比縮到看不清楚。 */
+.statgrid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 20px; align-items: start; margin-top: 20px; }
+.statgrid > * { min-width: 0; }   /* 少這行，寬的 SVG 會把整格撐出去 */
+.statgrid .sp12 { grid-column: span 12; }
+.statgrid .sp8 { grid-column: span 8; }
+.statgrid .sp6 { grid-column: span 6; }
+.statgrid .sp4 { grid-column: span 4; }
+/* 統計頁的卡片去邊框、靠陰影分層（模板的質感）。深色主題看不見陰影，用
+   一條比 --line 更淡的邊框代替，不然卡片會跟背景糊在一起 */
+.statgrid .card {
+  margin: 0; border: none; border-radius: 16px; padding: 18px 20px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 4px 14px rgba(16, 24, 40, 0.05);
+}
+@media (prefers-color-scheme: dark) {
+  .statgrid .card { border: 1px solid var(--line); box-shadow: none; }
+}
+.statgrid .tiles .tile {
+  border: none; border-radius: 16px; padding: 16px 18px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 4px 14px rgba(16, 24, 40, 0.05);
+}
+@media (prefers-color-scheme: dark) {
+  .statgrid .tiles .tile { border: 1px solid var(--line); box-shadow: none; }
+}
+@media (max-width: 1180px) {
+  .statgrid .sp8, .statgrid .sp6, .statgrid .sp4 { grid-column: span 12; }
+}
+
+.stats-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.headctl { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.showpick { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.showpick select { font: inherit; font-size: 12.5px; padding: 4px 8px; border: 1px solid var(--line);
+                   border-radius: 8px; background: var(--card); color: var(--ink); }
+.stats-head h2 { margin: 0 0 8px; font-size: 15px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+/* 說明只留一行：小卡裡兩三行說明會比圖還高 —— 完整那句掛在 title 上 */
+.stats-head .sub {
+  color: var(--muted); font-size: 12px; font-weight: 400;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .tilehead { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
 .tilehead h2 { margin: 0; font-size: 13px; font-weight: 500; color: var(--muted); }
-.rangepick { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+.rangepick { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 5px;
+             min-width: 0; max-width: 100%; }
+.quick { flex-wrap: wrap; }
+/* 窄卡的日期欄位縮一號並且讓它可以被壓縮：date input 自己有一個撐不下也不
+   讓步的原生寬度，不給 min-width: 0 的話第二個欄位會整個掉到卡片外面 */
+.statgrid .sp4 .rangepick .range, .statgrid .sp6 .rangepick .range { width: 100%; }
+.statgrid .sp4 .rangepick input[type="date"], .statgrid .sp6 .rangepick input[type="date"] {
+  font-size: 12px; padding: 3px 6px; flex: 1 1 120px; min-width: 0;
+}
+/* 窄卡放不下「標題 ＋ 日期」同一行：日期退到標題下面佔整行，不要擠出卡片外 */
+.statgrid .sp4 .stats-head, .statgrid .sp6 .stats-head { flex-direction: column; }
+.statgrid .sp4 .headctl, .statgrid .sp6 .headctl { flex-direction: column; width: 100%; }
+/* stretch 而不是 flex-start：flex-start 讓 .range 的 width:100% 算不出基準，
+   裡面的 date input 會被壓成零寬 */
+.statgrid .sp4 .rangepick, .statgrid .sp6 .rangepick { align-items: stretch; width: 100%; }
 .rangepick > label { font-size: 12px; color: var(--muted); }
 .rangepick .range { display: inline-flex; align-items: center; gap: 6px; }
 .rangepick input[type="date"] { margin-top: 0; font-size: 13px; padding: 4px 8px; }
@@ -286,23 +352,44 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 }
 .quick button:hover { color: var(--ink); }
 .quick button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
-.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; }
 .tiles .tile {
   background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px;
 }
 .tiles .tile .k { font-size: 12px; color: var(--muted); }
-.tiles .tile .v { font-size: 23px; margin-top: 2px; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.tiles .tile .v { font-size: 25px; margin-top: 2px; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
 .tiles .tile .d { font-size: 12px; color: var(--muted); margin-top: 1px; }
-.two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
-.two > .card { margin: 0; }
-.legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 2px 0 8px; font-size: 12.5px; color: var(--muted); }
+
+.legend { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 12px;
+          margin: -2px 0 6px; font-size: 11.5px; color: var(--muted); }
 .legend .lg { display: inline-flex; align-items: center; gap: 6px; }
-.legend .lg i { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+.legend .lg i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
 .legend .c1 { background: var(--s1); } .legend .c2 { background: var(--s2); }
 .legend .c3 { background: var(--s3); } .legend .c4 { background: var(--s4); }
 .legend .cline { background: var(--s3); height: 3px; border-radius: 2px; }
 .legend .cnet, .legend .cbal { background: var(--ink); height: 3px; border-radius: 2px; }
 .legend .chatch { border: 1px solid var(--axis); background: transparent; }
+.legend .cgap { background: var(--s1); opacity: 0.3; }
+
+/* 換圖的過渡（stats.js 的 swap）。期間一改就硬換的話，舊圖瞬間消失、卡片高度
+   跳一截，底下每一張卡跟著動 —— 看起來像畫面壞了而不是在換資料。
+   順序是：慢的時候先淡出 → 高度接過去 → 新內容淡入。 */
+.chart { transition: opacity .15s ease; }
+/* 與 .filters.loading 同一個做法：淡一點讓人知道正在換，但不要淡到看不清楚 */
+.chart.loading { opacity: .45; pointer-events: none; }
+/* 高度由 JS 鎖成舊高度再給新高度。新內容比鎖住的高度高時會溢出來蓋到下一張
+   卡，所以過渡期間裁掉 */
+.chart.swapping { overflow: hidden; transition: opacity .15s ease, height .2s ease; }
+.chart.swapping > * { animation: chartin .18s ease both; }
+@keyframes chartin {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+/* 會暈的人把動畫關掉就是真的要關掉：JS 那邊也走不換高度的那條路 */
+@media (prefers-reduced-motion: reduce) {
+  .chart, .chart.swapping { transition: none; }
+  .chart.swapping > * { animation: none; }
+}
 
 /* SVG 的樣式全包在 .chart 底下：grid / tick 這種通用名放到全域會撞到別頁 */
 .chart svg { display: block; }
@@ -316,6 +403,15 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 /* 折線壓在長條上時描一圈底色，不然兩條線交會處看不出誰在上面 */
 .chart .s3-ring { fill: none; stroke: var(--card); stroke-width: 6; stroke-linejoin: round; stroke-linecap: round; }
 .chart .s3-dot { fill: var(--s3); stroke: var(--card); stroke-width: 2; }
+.chart .s1line { fill: none; stroke: var(--s1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .s2line { fill: none; stroke: var(--s2); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .s1-dot { fill: var(--s1); stroke: var(--card); stroke-width: 2; }
+.chart .s2-dot { fill: var(--s2); stroke: var(--card); stroke-width: 2; }
+/* 折線底下的漸層。stop 的顏色寫在 CSS 裡，深色主題才跟著換 */
+.chart .gapgrad.from { stop-color: var(--s1); stop-opacity: 0.30; }
+.chart .gapgrad.to { stop-color: var(--s1); stop-opacity: 0.04; }
+.chart .balgrad.from { stop-color: var(--ink); stop-opacity: 0.16; }
+.chart .balgrad.to { stop-color: var(--ink); stop-opacity: 0.01; }
 .chart .bal, .chart .net { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; }
 .chart .bal-ring, .chart .net-ring { fill: none; stroke: var(--card); stroke-width: 6; stroke-linejoin: round; }
 .chart .bal-dot, .chart .net-dot { fill: var(--ink); stroke: var(--card); stroke-width: 2; }
