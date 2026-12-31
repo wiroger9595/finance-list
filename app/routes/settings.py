@@ -83,30 +83,55 @@ async def save_columns(
     request: Request,
     session: DbSession,
     user: ColumnManager,
-    table: Annotated[str, Form()],
-    # 一欄都沒勾時瀏覽器一個 show 都不會送，所以要有預設值
-    show: Annotated[list[str], Form()] = [],  # noqa: B006 —— FastAPI 的表單預設值
+    # 一頁一張 form，三張表一起送上來。一欄都沒勾的表在 show 裡完全不會出現，
+    # 所以要靠 table 認出它有被送出來 —— 不然「整張關掉」會被當成「沒送這張
+    # 表」而靜靜留著舊設定
+    table: Annotated[list[str], Form()] = [],  # noqa: B006 —— FastAPI 的表單預設值
+    show: Annotated[list[str], Form()] = [],  # noqa: B006 —— 同上
 ):
-    if table not in cols.TABLES:
-        flash(request, f"沒有「{table}」這張表。", "error")
+    unknown = [t for t in table if t not in cols.TABLES]
+    if unknown:
+        flash(request, f"沒有「{unknown[0]}」這張表。", "error")
         return _back()
 
-    chosen = set(show)
-    hidden = {c.key for c in cols.all_columns(table) if c.key not in chosen}
-    # 一欄都不留的話畫面上只剩表頭，而看到的人分不出那是設定造成的還是沒資料
-    if not cols.screen_columns(table, hidden):
-        flash(request, f"{cols.TABLE_NAMES[table]}至少要留一欄。", "error")
+    # 勾選框送的是「表:欄位」：三張表的欄位名會重複（兩邊都有 subtotal），
+    # 不帶表名的話一張表的勾選會算到另一張頭上
+    chosen: dict[str, set[str]] = {t: set() for t in table}
+    for value in show:
+        table_key, _, column_key = value.partition(":")
+        if table_key in chosen:
+            chosen[table_key].add(column_key)
+
+    hidden = {
+        t: {c.key for c in cols.all_columns(t) if c.key not in keys}
+        for t, keys in chosen.items()
+    }
+    # 一欄都不留的話畫面上只剩表頭，而看到的人分不出那是設定造成的還是沒資料。
+    # 有一張不合格就整批不存：存一半的話，哪幾張進去了只能自己回頭一張張看
+    empty = [t for t, keys in hidden.items() if not cols.screen_columns(t, keys)]
+    if empty:
+        flash(request, f"{cols.TABLE_NAMES[empty[0]]}至少要留一欄。", "error")
         return _back()
 
-    cols.save_hidden(session, table, hidden, actor=user.username)
-    record_action(
-        session,
-        actor=user.username,
-        action="column.update",
-        object_type="table_columns",
-        object_id=table,
-        detail={"hidden": sorted(hidden)},
-    )
+    before = cols.hidden_map(session, hidden)
+    changed = [t for t, keys in hidden.items() if keys != before[t]]
+    if not changed:
+        flash(request, "欄位顯示沒有變更。")
+        return _back()
+
+    # 沒動到的表不寫也不留稽核：一次存三張的話每按一次就是三筆紀錄，真正改過
+    # 的那一筆會被沒變的那兩筆淹掉
+    for t in changed:
+        cols.save_hidden(session, t, hidden[t], actor=user.username)
+        record_action(
+            session,
+            actor=user.username,
+            action="column.update",
+            object_type="table_columns",
+            object_id=t,
+            detail={"hidden": sorted(hidden[t])},
+        )
     session.commit()
-    flash(request, f"已更新{cols.TABLE_NAMES[table]}要顯示的欄位。")
+    names = "、".join(cols.TABLE_NAMES[t] for t in changed)
+    flash(request, f"已更新{names}要顯示的欄位。")
     return _back()

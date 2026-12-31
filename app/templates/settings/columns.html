@@ -10,28 +10,34 @@
   週表匯出不受影響：那是 CRM 批次出入金格式，欄位與順序由 CRM 的範本決定（不增不減）。
 </p>
 
-{% for t in tables %}
-{# 一張表一張 form：存檔時只送這一張的勾選，不會順手把另外兩張一起覆蓋掉 #}
-<form method="post" action="/settings/columns" class="columns">
-  <input type="hidden" name="table" value="{{ t.key }}">
-  <h2>{{ t.name }}</h2>
-  <div class="checks">
-    {% for c in t.columns %}
-    <label class="check">
-      <input type="checkbox" name="show" value="{{ c.key }}" {% if c.shown %}checked{% endif %}>
-      <span>{{ c.label }}</span>
-      {# 哪一格該有小字、寫什麼，由 routes/settings.py 的 _note 決定 #}
-      {% if c.note %}
-      <span class="hint">{{ c.note }}</span>
-      {% endif %}
-    </label>
-    {% endfor %}
-  </div>
+{# 三張表一張 form，一顆儲存：這一頁的改動幾乎都橫跨好幾張表（總表關掉紅利，
+   週表那兩區也要跟著關），一張表一顆儲存只是把同一個動作拆成三次按。 #}
+<form method="post" action="/settings/columns">
+  {% for t in tables %}
+  <section class="columns">
+    {# 一欄都沒勾的表在 show 裡完全不出現，要靠這個才認得出它有被送出來 #}
+    <input type="hidden" name="table" value="{{ t.key }}">
+    <h2>{{ t.name }}</h2>
+    <div class="checks">
+      {% for c in t.columns %}
+      <label class="check">
+        {# 三張表的欄位名會重複（兩邊都有 subtotal），所以值要連表一起送 #}
+        <input type="checkbox" name="show" value="{{ t.key }}:{{ c.key }}"
+               {% if c.shown %}checked{% endif %}>
+        <span>{{ c.label }}</span>
+        {# 哪一格該有小字、寫什麼，由 routes/settings.py 的 _note 決定 #}
+        {% if c.note %}
+        <span class="hint">{{ c.note }}</span>
+        {% endif %}
+      </label>
+      {% endfor %}
+    </div>
+  </section>
+  {% endfor %}
   <div class="actions">
-    <button class="primary" type="submit">儲存{{ t.name }}</button>
+    <button class="primary" type="submit">儲存</button>
   </div>
 </form>
-{% endfor %}
 
 <script src="/static/columns.js?v={{ static_version }}" defer></script>
 {% endblock %}

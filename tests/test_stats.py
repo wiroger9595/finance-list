@@ -1,7 +1,8 @@
 """統計頁的數字。
 
-釘死三件最容易悄悄錯掉的事：快照上的台幣有沒有換回美元、週表還沒產到的那
-一段有沒有被當成 0、以及四張圖的合計彼此對不對得起來。
+釘死四件最容易悄悄錯掉的事：總表的負數列有沒有被認成出金（而不是負的入金）、
+快照上的台幣有沒有換回美元、週表還沒產到的那一段有沒有被當成 0、以及四張圖的
+合計彼此對不對得起來。
 """
 
 from __future__ import annotations
@@ -58,12 +59,95 @@ def filled(session):
     return session
 
 
+@pytest.fixture
+def with_outflow(filled):
+    """在 filled 之上加三列，把出金規則的三種情況一次擺齊。
+
+    規則：總表上 bonus_status 標「出金」而且金額為負的那一列才是客戶出金
+    （Robert 定案，2026-12-31）。正數那幾列是被標記「已出金」的原始進場列，
+    它們仍然是入金 —— 狀態欄講的是這張合約後來怎麼了。
+    """
+    filled.add_all([
+        # 客戶出金：金額為負、狀態「出金」
+        Contract(id=4, buy_account="50004", trade_date=date(2026, 12, 20),
+                 amount_usd=-25_000 * USD, bonus_status="出金",
+                 client_code="BKS-AAA111"),
+        # 狀態是「出金」但金額為正 —— 那是當初的進場列，算入金
+        Contract(id=5, buy_account="50005", trade_date=date(2026, 12, 21),
+                 amount_usd=15_000 * USD, bonus_status="出金",
+                 client_code="BKS-BBB222"),
+        # 金額為負、狀態卻是「平倉」—— 兩邊都不算，只記次數
+        Contract(id=6, buy_account="50006", trade_date=date(2026, 12, 22),
+                 amount_usd=-8_000 * USD, bonus_status="平倉",
+                 client_code="BKS-BBB222"),
+    ])
+    filled.commit()
+    return filled
+
+
+def test_出金是總表上標出金的負數列(with_outflow):
+    total = stats.summary(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
+    assert total.outflow == 25_000 * USD      # 取絕對值，不是 -25,000
+
+
+def test_狀態標出金但金額為正的列仍然是入金(with_outflow):
+    """狀態欄講的是這張合約後來怎麼了，不是這一列記的是哪一種錢。"""
+    total = stats.summary(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
+    assert total.inflow == (200_000 + 15_000) * USD
+    assert total.contracts == 4
+
+
+def test_負數列不會被當成負的入金扣掉(with_outflow):
+    """最容易悄悄錯掉的一種：出金列留在入金那一側，入金就變成淨額，
+    而且畫面上看不出少了什麼。"""
+    total = stats.summary(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
+    # 215,000 而不是 215,000 - 25,000 - 8,000
+    assert total.inflow == 215_000 * USD
+
+
+def test_負數但狀態不是出金的列兩邊都不算只記次數(with_outflow):
+    """實測總表有 6 列是這樣（都是「平倉」）。猜哪一邊都是一筆錯帳，
+    所以兩邊都不算，由畫面問得出來。"""
+    total = stats.summary(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
+    assert total.unclassified == 1
+    assert total.outflow == 25_000 * USD      # 那 8,000 沒有混進出金
+    assert total.inflow == 215_000 * USD      # 也沒有混進入金
+
+
+def test_未分類的列在畫面上講出來(client, user, with_outflow):
+    login(client)
+    res = client.get("/stats/panel/kpi?from=2026-12-01&to=2026-12-31")
+    assert "1 列的金額是負數、狀態卻不是「出金」" in res.text
+
+
+def test_累積出金不是零(with_outflow):
+    """Robert 回報的那張圖：累積成長的出金畫成 0，但總表裡每一筆出金都有記錄。
+
+    出金曾經只讀 weekly_payout，而那張快照被 migration f2a61c84de95 連帶清空
+    （DROP TABLE contract 觸發 ON DELETE CASCADE），整條曲線就貼著零線。
+    """
+    growth = stats.cumulative(with_outflow, date(2026, 12, 1), date(2026, 12, 31),
+                              stats.DAY)
+    assert growth[-1][2] == 25_000 * USD
+    assert growth[-1][1] == 215_000 * USD
+    assert growth[-1][1] - growth[-1][2] == 190_000 * USD
+
+
+def test_排行的出金跟著算到那位客戶身上(with_outflow):
+    rows = stats.ranking(with_outflow, date(2026, 12, 1), date(2026, 12, 31))
+    by_name = {r.name: r for r in rows}
+    assert by_name["陳○明"].outflow == 25_000 * USD
+    assert by_name["林○華"].outflow == 0      # 那 8,000 是平倉，不算出金
+
+
 def test_台幣小計換回美元(filled):
     total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
     # 31,000 + 62,000 台幣 ÷ 31 = 3,000 美元，不是 93,000
-    assert total.outflow == 3_000 * USD
+    assert total.payouts == 3_000 * USD
     assert total.inflow == 200_000 * USD
     assert total.contracts == 3
+    # 快照的小計不進 outflow：那一格是客戶出金，兩種是不同的錢
+    assert total.outflow == 0
 
 
 def test_MT扣帳不換匯(filled):
@@ -89,18 +173,22 @@ def test_匯率解不出來的列不算成零(filled):
     filled.commit()
     total = stats.summary(filled, date(2026, 12, 1), date(2026, 12, 31))
     assert total.unconvertible == 1
-    assert total.outflow == 3_000 * USD      # 那一列沒有被當成 0 加進來
+    assert total.payouts == 3_000 * USD      # 那一列沒有被當成 0 加進來
 
 
-def test_餘額只畫到週表涵蓋得到的那一天(filled):
-    """12/18 之後還沒產週表 —— 出金是未知，餘額線不該繼續往後畫。"""
+def test_餘額畫到期間最後一天不被週表截斷(filled):
+    """出金改讀總表之後，週表產到哪一天跟餘額算不算得出來沒有關係了。
+
+    這條規矩 2026-12-31 反過來：原本停在 covered_through 是因為出金來自快照，
+    停住才不會把未知畫成 0；現在停住反而會砍掉算得出來的那一段。
+    """
     rows = stats.series(filled, date(2026, 12, 1), date(2026, 12, 31), stats.DAY)
     balance, opening = stats.balance_series(filled, date(2026, 12, 1), date(2026, 12, 31), rows)
     assert stats.covered_through(filled) == date(2026, 12, 18)
-    assert balance[-1][0].end == date(2026, 12, 18)
+    assert balance[-1][0].end == date(2026, 12, 31)
     assert opening == 0                      # 12/01 之前沒有任何資料
-    # 12/18 的餘額 = 入金 200,000 減已結算的出金 3,000
-    assert balance[-1][1] == 197_000 * USD
+    # 三張合約進場、沒有任何出金列
+    assert balance[-1][1] == 200_000 * USD
 
 
 def test_期初是區間之前累積下來的(filled):
@@ -115,6 +203,7 @@ def test_各桶加總等於總計(filled):
     rows = stats.series(filled, start, end, stats.DAY)
     assert sum(f.inflow for _, f in rows) == total.inflow
     assert sum(f.outflow for _, f in rows) == total.outflow
+    assert sum(f.payouts for _, f in rows) == total.payouts
     assert sum(f.mt_debit for _, f in rows) == total.mt_debit
 
 
@@ -122,7 +211,7 @@ def test_排行把未關聯單獨列出來(filled):
     rows = stats.ranking(filled, date(2026, 12, 1), date(2026, 12, 31))
     assert [r.name for r in rows] == ["陳○明", "林○華", "未關聯"]
     assert rows[0].inflow == 100_000 * USD
-    assert rows[0].outflow == 1_000 * USD     # 31,000 台幣 ÷ 31
+    assert rows[0].outflow == 0               # 這份 fixture 沒有出金列
     assert rows[-1].inflow == 40_000 * USD
 
 
@@ -172,10 +261,10 @@ def test_累積從區間之前接著算(filled):
     assert growth[0][1] >= 160_000 * USD
 
 
-def test_累積只畫到週表涵蓋得到的那一天(filled):
-    """出金未知的那一段繼續畫，落差會假性擴大 —— 看起來像賺更多。"""
+def test_累積畫到期間最後一天不被週表截斷(filled):
+    """與 balance_series 同一條規矩（2026-12-31 反轉）。"""
     growth = stats.cumulative(filled, date(2026, 12, 1), date(2026, 12, 31), stats.DAY)
-    assert growth[-1][0].end == date(2026, 12, 18)
+    assert growth[-1][0].end == date(2026, 12, 31)
 
 
 
@@ -267,7 +356,7 @@ def test_匯率換不回來的列在畫面上講出來(client, user, filled):
     filled.commit()
     login(client)
     res = client.get("/stats/panel/kpi?from=2026-12-01&to=2026-12-31")
-    assert "1 列的匯率換不回美元" in res.text
+    assert "1 列週表的匯率換不回美元" in res.text
 
 
 def test_沒有資料也畫得出來(client, user):

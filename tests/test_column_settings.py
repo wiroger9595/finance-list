@@ -20,6 +20,23 @@ def login(client, username="robert", password=PASSWORD):
                        follow_redirects=False)
 
 
+def form_data(*off):
+    """整張設定頁原樣送出：三張表一起，勾的是現在看得到的那幾欄。
+
+    off 裡的 (表, 欄位) 不勾 —— 就是在頁面上把那一格關掉再按儲存。
+    """
+    skip = set(off)
+    return {
+        "table": list(cols.TABLES),
+        "show": [
+            f"{table}:{c.key}"
+            for table in cols.TABLES
+            for c in cols.all_columns(table)
+            if not c.hidden_by_default and (table, c.key) not in skip
+        ],
+    }
+
+
 # ---------------------------------------------------------------- 欄位定義
 
 
@@ -181,18 +198,52 @@ def test_everyone_else_is_refused(client, make_user, role):
 
 
 def test_saving_from_the_page_hides_the_column_and_writes_audit(client, session, make_user):
+    """沒動到的那兩張表不留稽核 —— 一次送三張，紀錄只有真的改過的那一張。"""
     make_user("eda", role="operator")
     login(client, "eda")
     # 表單送的是「要顯示的欄位」（勾起來的 checkbox），存下來的是沒被勾的那些
-    shown = [c.key for c in cols.all_columns(cols.CONTRACT)
-             if not c.hidden_by_default and c.key != "subtotal"]
     response = client.post("/settings/columns",
-                           data={"table": cols.CONTRACT, "show": shown},
+                           data=form_data((cols.CONTRACT, "subtotal")),
                            follow_redirects=False)
     assert response.status_code == 303
     assert "subtotal" in cols.hidden_for(session, cols.CONTRACT)
     entry = session.scalars(select(AuditLog).where(AuditLog.action == "column.update")).one()
     assert entry.actor == "eda" and entry.object_id == cols.CONTRACT
+
+
+def test_one_save_covers_all_three_tables(client, session, make_user):
+    """一頁一顆儲存：按一次要把三張表的勾選一起存進去。"""
+    make_user("eda", role="operator")
+    login(client, "eda")
+    client.post("/settings/columns",
+                data=form_data((cols.CONTRACT, "remark"),
+                               (cols.WEEKLY_BONUS, "mt_debit"),
+                               (cols.WEEKLY_PERF3, "entry_cost")),
+                follow_redirects=False)
+    assert "remark" in cols.hidden_for(session, cols.CONTRACT)
+    assert "mt_debit" in cols.hidden_for(session, cols.WEEKLY_BONUS)
+    assert "entry_cost" in cols.hidden_for(session, cols.WEEKLY_PERF3)
+
+
+def test_the_same_column_name_in_two_tables_stays_apart(client, session, make_user):
+    """總表與週表都有 subtotal —— 關掉總表那一欄不能順手把週表的也關掉。"""
+    make_user("eda", role="operator")
+    login(client, "eda")
+    client.post("/settings/columns", data=form_data((cols.CONTRACT, "subtotal")),
+                follow_redirects=False)
+    assert "subtotal" in cols.hidden_for(session, cols.CONTRACT)
+    assert "subtotal" not in cols.hidden_for(session, cols.WEEKLY_BONUS)
+
+
+def test_an_empty_table_blocks_the_whole_save(client, session, make_user):
+    """有一張表被清空就整批不存 —— 存一半的話哪幾張進去了只能回頭一張張看。"""
+    make_user("eda", role="operator")
+    login(client, "eda")
+    data = form_data((cols.WEEKLY_BONUS, "mt_debit"))
+    data["show"] = [v for v in data["show"] if not v.startswith(f"{cols.CONTRACT}:")]
+    client.post("/settings/columns", data=data, follow_redirects=False)
+    assert "mt_debit" not in cols.hidden_for(session, cols.WEEKLY_BONUS)
+    assert session.scalars(select(TableColumnSetting)).all() == []
 
 
 def test_a_table_cannot_be_emptied_completely(client, session, make_user):

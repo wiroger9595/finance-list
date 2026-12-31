@@ -133,27 +133,27 @@ def build_panel(session, name: str, start: date, end: date, warn: str = "",
     if name == "kpi":
         total = stats.summary(session, start, end)
         opening = stats.opening_balance(session, start)
-        closing_end = min(end, covered) if covered else start - timedelta(days=1)
-        closing = opening
-        if closing_end >= start:
-            settled = stats.summary(session, start, closing_end)
-            closing = opening + settled.inflow - settled.outflow
+        # 入金出金現在同源，期末剩餘直接算得出來，不必再切到週表涵蓋得到的那天
+        closing = opening + total.inflow - total.outflow
         panel.tiles = [
             ("期間入金", charts.money(total.inflow), f"{total.contracts} 張合約進場"),
-            ("期間出金", charts.money(total.outflow),
-             f"涵蓋至 {covered:%m/%d}" if covered and end > covered else "整段已結算"),
-            ("MT 扣帳", charts.money(total.mt_debit), "不計入剩餘金額"),
+            ("期間出金", charts.money(total.outflow), "總表上標「出金」的列"),
+            ("MT 扣帳", charts.money(total.mt_debit),
+             f"涵蓋至 {covered:%m/%d}" if covered and end > covered else "不計入剩餘金額"),
             ("期末剩餘", charts.money(closing), f"期初 {charts.money(opening)}"),
         ]
-        # 出金與入金各有各的「沒算進來」，兩種可能同時發生 —— 只講一種的話，
-        # 另一種的差額就變成查不出來的錢
+        # 每一種「沒算進來」都要講，而且可能同時發生 —— 只講一種的話，另一種
+        # 的差額就變成查不出來的錢
         notes = []
-        if total.unconvertible:
-            notes.append(f"有 {total.unconvertible} 列的匯率換不回美元（例如人工標記的"
-                         f" HKD7.83651），那些錢沒有算進期間出金。")
+        if total.unclassified:
+            notes.append(f"有 {total.unclassified} 列的金額是負數、狀態卻不是「出金」"
+                         f"（都是「平倉」），入金與出金都沒有算它們。")
         if total.unpriced:
             notes.append(f"有 {total.unpriced} 列的金額不是美元（例如 HK30），"
                          f"在合約上指定美元金額之前不會算進期間入金。")
+        if total.unconvertible:
+            notes.append(f"有 {total.unconvertible} 列週表的匯率換不回美元（例如人工"
+                         f"標記的 HKD7.83651），那些錢沒有算進 MT 扣帳與出金組成。")
         panel.note = " ".join(notes)
         return panel
 
@@ -183,8 +183,6 @@ def build_panel(session, name: str, start: date, end: date, warn: str = "",
         panel.headers = ("期間", "累積入金", "累積出金", "剩餘金額")
         panel.rows = [(b.label, charts.money(cin), charts.money(cout),
                        charts.money(cin - cout)) for b, cin, cout in rows]
-        if covered and end > covered:
-            panel.note = f"{covered:%m/%d} 之後還沒產生週表，曲線只畫到那裡。"
         return panel
 
     if name == "monthly":
@@ -204,12 +202,12 @@ def build_panel(session, name: str, start: date, end: date, warn: str = "",
         grain = stats.WEEK if (stop - start).days + 1 <= 140 else stats.MONTH
         rows = stats.series(session, start, stop, grain)
         panel.svg = charts.breakdown(rows)
-        panel.headers = ("期間",) + stats.PART_LABELS + ("實際出金",)
+        panel.headers = ("期間",) + stats.PART_LABELS + ("實際發放",)
         panel.rows = [
             (b.label, charts.money(f.parts[0]), charts.money(f.parts[1]),
              "−" + charts.money(f.parts[2]), "−" + charts.money(f.parts[3]),
-             charts.money(f.outflow))
-            for b, f in rows if f.outflow > 0
+             charts.money(f.payouts))
+            for b, f in rows if f.payouts > 0
         ]
         if stop < end:
             panel.note = f"{stop:%m/%d} 之後還沒產生週表，這張只畫到那裡。"
@@ -223,7 +221,8 @@ def build_panel(session, name: str, start: date, end: date, warn: str = "",
     panel.rows = _money_rows(rows)
     if covered and end > covered:
         panel.note = (f"{covered + timedelta(days=1):%m/%d} 起尚未產生週表 —— "
-                      f"出金與剩餘金額不是 0，是未知。")
+                      f"MT 扣帳那條線不是 0，是未知。入金、出金與剩餘金額"
+                      f"來自總表，不受影響。")
     return panel
 
 

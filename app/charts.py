@@ -318,9 +318,9 @@ def flows(rows: list[tuple[Bucket, Flow]], balance: list[tuple[Bucket, int]],
 
 # ── 圖 2：出金組成（零線上下的發放項／扣項 + 淨額線）────────────────
 def breakdown(rows: list[tuple[Bucket, Flow]], w: float = NARROW) -> str:
-    rows = [(b, f) for b, f in rows if f.outflow > 0]
+    rows = [(b, f) for b, f in rows if f.payouts > 0]
     if not rows:
-        return _empty("這段期間沒有出金 —— 週表還沒產到這裡，或本來就沒有發放。")
+        return _empty("這段期間沒有發放 —— 週表還沒產到這裡，或本來就沒有發放。")
 
     pw = w - ML - MR
     slot = pw / len(rows)
@@ -361,13 +361,13 @@ def breakdown(rows: list[tuple[Bucket, Flow]], w: float = NARROW) -> str:
             s.append(f'<path class="{cls}" d="{bar(x, bw, base + GAP, tip)}" '
                      f'data-tip="{esc(f"{bucket.label}　{name} −{money(value)}")}"/>')
             base = tip
-        net_pts.append((cx(i), y(flow.outflow), bucket.label, flow.outflow))
+        net_pts.append((cx(i), y(flow.payouts), bucket.label, flow.payouts))
 
     path = smooth([(px, py) for px, py, _, _ in net_pts])
     s.append(f'<path class="net-ring" d="{path}"/><path class="net" d="{path}"/>')
     for px, py, label, value in net_pts:
         s.append(f'<circle class="net-dot" cx="{px:.1f}" cy="{py:.1f}" r="4.5" '
-                 f'data-tip="{esc(f"{label}　實際出金 {money(value)}")}"/>')
+                 f'data-tip="{esc(f"{label}　實際發放 {money(value)}")}"/>')
     px, py, _, value = net_pts[-1]
     if px + 80 > w - MR:
         s.append(f'<text class="endlabel" x="{px - 10:.1f}" y="{py + 4:.1f}" '
